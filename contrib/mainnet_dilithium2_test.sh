@@ -73,7 +73,7 @@ error() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 lookup_utxo_value() {
     local txid="$1"; local vout="$2"; local val=""
     val=$(curl -sf "https://sochain.com/api/v3/transaction/DOGE/${txid}" 2>/dev/null \
-        | python3 -c "import sys,json; d=json.load(sys.stdin); o=d['data']['outputs'][${vout}]; print(int(float(o['value'])*1e8))" 2>/dev/null || true)
+        | python3 -c "import sys,json; from decimal import Decimal; d=json.load(sys.stdin); o=d['data']['outputs'][${vout}]; print(int(Decimal(str(o['value']))*100000000))" 2>/dev/null || true)
     if [ -n "$val" ] && [ "$val" -gt 0 ] 2>/dev/null; then echo "$val"; return 0; fi
     val=$(curl -sf "https://api.blockcypher.com/v1/doge/main/txs/${txid}" 2>/dev/null \
         | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['outputs'][${vout}]['value'])" 2>/dev/null || true)
