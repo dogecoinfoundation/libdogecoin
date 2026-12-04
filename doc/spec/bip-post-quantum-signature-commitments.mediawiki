@@ -200,6 +200,34 @@ The 23-byte canonical carrier scriptPubKey (<code>OP_HASH160 <h160> OP_EQUAL</co
 
 Future carriers reusing this redeem template MUST register a distinct 8-byte TAG8 to avoid collision with the PQ prefixes defined above.
 
+====Phase 1: Optional Authenticated P2SH Carrier Profile====
+
+Because the minimal 6-byte <code>redeemScript_carrier</code> (<code>5×OP_DROP OP_TRUE</code>) contains no signature check, any carrier output created in TX_C is consensus-level anyone-can-spend until TX_R confirms. For production wallets or higher-value carrier outputs (e.g., 0.1–1.0 DOGE per part across multi-part reveals), implementations MAY use an authenticated redeem template that keeps the exact same leading <code><TAG8> <HDR8> <CHUNK0> <CHUNK1> <CHUNK2></code> layout while preventing third-party UTXO theft or reveal-blocking:
+
+<source>
+scriptSig pushes (push-only):
+  <TAG8> <HDR8> <CHUNK0> <CHUNK1> <CHUNK2> <sig> <redeemScript_auth>
+
+redeemScript_auth (41 bytes, max 500-byte chunks = 1500 bytes/part, scriptSig <= 1643 bytes):
+  <33-byte-pubkey> OP_CHECKSIGVERIFY
+  OP_DROP OP_DROP OP_DROP OP_DROP OP_DROP
+  OP_1
+</source>
+
+Where stronger mempool integrity against third-party chunk mutation is also desired (binding the three payload chunks into the P2SH address itself at L1), implementations MAY replace the three chunk drops with SHA-256 locks:
+
+<source>
+redeemScript_auth_locked (143 bytes, max 465-byte chunks = 1395 bytes/part, scriptSig <= 1641 bytes):
+  <33-byte-pubkey> OP_CHECKSIGVERIFY
+  OP_SHA256 <SHA256(CHUNK2)> OP_EQUALVERIFY
+  OP_SHA256 <SHA256(CHUNK1)> OP_EQUALVERIFY
+  OP_SHA256 <SHA256(CHUNK0)> OP_EQUALVERIFY
+  OP_DROP OP_DROP
+  OP_1
+</source>
+
+Both variants preserve the leading five pushes (<code>TAG8</code>, <code>HDR8</code>, <code>CHUNK0..2</code>) and fit within Dogecoin Core's 520-byte push/redeemScript limit and 1650-byte standard <code>scriptSig</code> limit even with worst-case 73-byte DER signatures. Note that because an authenticated carrier's P2SH <code>scriptPubKey</code> is unique per funder pubkey (and per part when hash-locked), verifiers reconstructing <code>TX_BASE</code> from <code>TX_C</code> MUST identify the carrier outputs by the exact <code>(txid, vout)</code> outpoints spent by <code>TX_R</code>'s carrier inputs rather than matching a single static P2SH <code>scriptPubKey</code>.
+
 ====Phase 1: Verification using on-chain data only====
 
 Given TX_R:
@@ -344,6 +372,10 @@ Users must not interpret commitment publication alone as equivalent to consensus
 Canonical encoding requirements are mandatory to avoid ambiguous parsing and commitment spoofing via non-standard script shapes.
 
 For transaction-binding assurance, validators should verify that revealed PQ signatures are computed over the correct transaction sighash32 for the referenced input and hash type, then compare recomputed commitment32 against the tagged on-chain value.
+
+'''Anyone-can-spend and reveal-griefing risk on unauthenticated P2SH carriers:''' When using the minimal 6-byte <code>5×OP_DROP OP_TRUE</code> carrier redeem script, every carrier output in TX_C is spendable by any party before TX_R confirms. A mempool observer or miner can sweep the carrier UTXOs (e.g. 0.1–1.0 DOGE per part) or broadcast a conflicting spend carrying invalid data, both stealing the carrier funding and preventing TX_R from confirming. Deployments exposing TX_C to the public mempool with non-trivial carrier values SHOULD either minimize the window/value exposed or adopt the authenticated P2SH carrier profile (<code><pubkey> OP_CHECKSIGVERIFY ...</code>, optionally with per-chunk <code>OP_SHA256 ... OP_EQUALVERIFY</code> locks) described above.
+
+'''FIPS 204 algorithm naming note:''' The <code>DIL2</code> / <code>DIL2FULL</code> tag (<code>pk_len = 1312</code>, <code>sig_len = 2420</code>) matches NIST FIPS 204 ML-DSA-44 (Security Category 2). Future revisions targeting NIST Security Category 3 MAY reserve a distinct 4-byte/8-byte tag pair for ML-DSA-65 (<code>pk_len = 1952</code>, <code>sig_len = 3309</code>; 4 parts under the 1500-byte authenticated carrier or 3 parts if a previously committed public key is referenced).
 
 ==Reference Implementation==
 
