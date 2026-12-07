@@ -524,7 +524,7 @@ When using -n with a mnemonic, instead of main_wallet.db, spvnode will generate 
 
 > **Note**: Falcon-512, Dilithium2, and shared PQC carrier/utility commands require the `--enable-liboqs` configure flag. Raccoon-G-44 commands additionally require `--enable-raccoon-g`.
 
-The `such` tool includes PQC commands for three signature algorithms — **Falcon-512**, **Dilithium2** (ML-DSA-44), and **Raccoon-G-44** — plus shared carrier infrastructure and transaction helpers.
+The `such` tool includes PQC commands for three signature algorithms — **Falcon-512**, **Dilithium2** (ML-DSA-44), and **Raccoon-G-44** — plus shared carrier infrastructure and transaction helpers. Dilithium2 here is ML-DSA-44, not the older Dilithium2 algorithm.
 
 ### Available PQC Commands
 
@@ -553,11 +553,15 @@ The `such` tool includes PQC commands for three signature algorithms — **Falco
 
 #### Dilithium2 Commands (requires `--enable-liboqs`)
 
+The legacy `dilithium2_sign` and `dilithium2_verify` commands use an empty context; `mldsa44_sign` and `mldsa44_verify` use `dogecoin-pqc-commitment-v1` for v2 carriers. Their signatures are not interchangeable.
+
 | Command | Required Flags | Description |
 | - | - | - |
 | dilithium2_keygen | None | Generates a Dilithium2/ML-DSA-44 keypair (public key: 1312 bytes, secret key: 2560 bytes) |
-| dilithium2_sign | -p, -x | Signs message bytes with Dilithium2 secret key. Returns signature (~2420 bytes) |
-| dilithium2_verify | -k, -x, -s | Verifies a Dilithium2 signature against message bytes and public key |
+| dilithium2_sign | -p, -x | Signs message bytes with Dilithium2 and an empty context |
+| dilithium2_verify | -k, -x, -s | Verifies a Dilithium2 signature with an empty context |
+| mldsa44_sign | -p, -x | Signs message bytes with the v2 context |
+| mldsa44_verify | -k, -x, -s | Verifies an ML-DSA-44 signature with the v2 context |
 | dilithium2_commit | -k, -s | Generates a 32-byte SHA256 commitment from public key and signature for OP_RETURN |
 | dilithium2_add_commit_tx | -x, -s | Appends an OP_RETURN output carrying `DIL2` ‖ commit32 to a raw transaction |
 | dilithium2_add_commit_and_carrier_tx | -x, -m, -k, -s | Appends both OP_RETURN commitment and P2SH carrier outputs to a raw transaction |
@@ -815,52 +819,64 @@ full_len: <bytes>
 payload: <payload_hex>
 ```
 
-### Testnet Workflow Helpers
+### Mainnet v2 end-to-end tests
 
-For end-to-end testnet command flow, use the provided scripts:
-- `contrib/testnet_falcon_test.sh`
-- `contrib/testnet_dilithium2_test.sh`
-- `contrib/testnet_raccoong_test.sh`
+Here, **v2 means Phase 1 carrier format version 2**, not the Phase 2
+consensus opcode. Verification is an application-layer SPV check.
 
-For end-to-end mainnet command flow, use:
-- `contrib/mainnet_falcon_test.sh`
-- `contrib/mainnet_dilithium2_test.sh`
-- `contrib/mainnet_raccoong_test.sh`
+The `contrib/mainnet_pq_cascade_test.sh` runner tests Falcon-512, ML-DSA-44,
+and experimental Raccoon-G-44; the individual `mainnet_*_test.sh` scripts
+run one algorithm. These entry points replace the former v1 implementations;
+they retain the funded-wallet, UTXO, fee, timeout, and automatic-broadcast
+environment variables, but their log format and interactive options differ.
+Build `such`, `sendtx`, and `spvnode` with networking,
+liboqs, and Raccoon-G enabled. Supply a confirmed P2PKH UTXO and a private
+WIF file, and explicitly authorize spending:
 
-These scripts walk through wallet/faucet setup, key generation, signing, commitment generation, transaction construction, canonical P2SH data-carrier attachment, and SPV monitoring commands.
-
-For non-interactive execution (recommended for reproducible reruns/log capture), set:
-
-- `NON_INTERACTIVE=1`
-- `AUTO_BROADCAST=1`
-- `RAW_UNSIGNED_TX=<unsigned_raw_tx_hex>`
-- `SCRIPT_PUBKEY=<prevout_script_pubkey_hex>`
-By default they run on testnet (`NETWORK=testnet`). To run the same flow on mainnet, set `NETWORK=mainnet` and provide a funded mainnet WIF/address context.
-
-### Automated Testing Scripts
-
-Comprehensive testnet integration test scripts are available for each algorithm:
-```bash
-./contrib/testnet_falcon_test.sh
-./contrib/testnet_dilithium2_test.sh
-./contrib/testnet_raccoong_test.sh
+```sh
+contrib/mainnet_pq_cascade_test.sh --broadcast \
+  --such /path/to/such --sendtx /path/to/sendtx --spvnode /path/to/spvnode \
+  --address ADDRESS --wif-file /private/path/wif \
+  --txid TXID --vout 0 --value KOINU --script P2PKH_SCRIPT_HEX \
+  --output-dir /private/path/new-run
 ```
 
-These scripts automate:
-- Testnet wallet generation
-- PQC keypair generation (Falcon-512, Dilithium2, or Raccoon-G-44)
-- tx_sighash signing
-- Commitment generation
-- Canonical P2SH carrier reveal carriage of PQC public key/signature
-- SPV monitoring instructions
+For the original non-interactive interface, the runner also accepts
+`FUNDED_WIF`, `FUNDED_ADDR`, `FUNDED_UTXO_TXID`, `FUNDED_UTXO_VOUT`,
+`FUNDED_UTXO_VALUE_KOINU`, `FUNDED_UTXO_SCRIPT_PUBKEY`, and
+`AUTO_BROADCAST=1`. The cascade also accepts the corresponding `START_*`
+funding variables. WIFs should be supplied through a private file where
+possible, rather than environment variables.
 
-For protocol rationale/specification details, see:
-- `doc/spec/bip-post-quantum-signature-commitments.mediawiki`
+The runner first checks the UTXO with a public explorer and locally preflights
+all stages. It sends a preparatory payment to the same address so a fresh
+checkpoint-based SPV wallet can retain the authenticated input-0 parent.
+Each stage builds sender-spendable v2 TX_C and TX_R, checks a nonzero restore
+index and rejects altered signatures, then waits for the exact TX_C, TX_R,
+and commitment to pass wallet-backed SPV verification. ML-DSA-44 also checks
+that the legacy empty context rejects the Phase 1 signature. The fresh output
+directory retains signed transactions and relay/SPV logs for recovery if a
+broadcast or confirmation fails. Fees are real and policy-dependent; inspect
+the fee options and funding before running. The CLI currently passes the WIF
+to `such` as a process argument, visible to other users on a shared host.
+The directory also contains `such.log`, per-transaction relay logs, full
+`spvnode.log` output, and a combined `mainnet_run.log`. Private keys are
+redacted from the `such` transcript. A later no-broadcast synthetic tool
+preflight and SPV rescan are in `doc/phase1-mainnet-2026-12-09-tool-replay.log`.
+To resume published stages without creating replacements, pass the original
+preparatory transaction's hex file with `--prepared-tx` and its output as the
+funding UTXO, plus `--resume-dir` pointing to the prior artifact directory.
+The scanner must verify each saved pair before continuing.
+
+The older testnet scripts and examples below use v1 carriers, which are
+anyone-can-spend; they are historical and must not be used to protect funds.
+See `doc/spec/bip-post-quantum-signature-commitments.mediawiki` for the format
+and security limitations.
 
 ### Mainnet PQC Carrier Transaction Examples (Confirmed April 8, 2026)
 
-The following real mainnet transactions demonstrate the two-transaction PQC carrier flow
-with SPV node validation of Falcon-512 commitments.
+These historical transactions use the unsafe v1 carrier and do not demonstrate
+v2 carrier or signature verification.
 
 #### Transaction Flow Overview
 

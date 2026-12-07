@@ -175,6 +175,7 @@ extern void test_spv();
 extern void test_headers_db_write_appends();
 extern void test_bip37_filter_state();
 extern void test_bip37_merkleblock_vector();
+extern void test_spv_full_block_merkle_authentication();
 extern void test_cfheadersdb();
 #else
 extern void test_net_flag_not_defined();
@@ -335,6 +336,7 @@ int main()
     u_run_test(test_spv);
     u_run_test(test_bip37_filter_state);
     u_run_test(test_bip37_merkleblock_vector);
+    u_run_test(test_spv_full_block_merkle_authentication);
     u_run_test(test_cfheadersdb);
 #else
     u_run_test(test_net_flag_not_defined);

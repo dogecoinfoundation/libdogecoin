@@ -113,6 +113,7 @@ dogecoin_bool raccoong_xof_sample_q(uint64_t out[/* RACCOONG_N */],
             out[i++] = x;
         }
     }
+    dogecoin_mem_zero(&ctx, sizeof(ctx));
     return true;
 }
 
@@ -168,6 +169,7 @@ dogecoin_bool raccoong_chal_poly(int8_t out[256],
             wt++;
         }
     }
+    dogecoin_mem_zero(&ctx, sizeof(ctx));
     return true;
 }
 
@@ -241,6 +243,7 @@ dogecoin_bool raccoong_hash_vec(uint8_t out[RACCOONG_C_HASH_BYTES],
     }
     shake256_finalize(&ctx);
     shake256_squeeze(&ctx, out, RACCOONG_C_HASH_BYTES);
+    dogecoin_mem_zero(&ctx, sizeof(ctx));
     return true;
 }
 
@@ -270,6 +273,7 @@ dogecoin_bool raccoong_pk_hash(uint8_t out[RACCOONG_C_HASH_BYTES],
     }
     shake256_finalize(&ctx);
     shake256_squeeze(&ctx, out, RACCOONG_C_HASH_BYTES);
+    dogecoin_mem_zero(&ctx, sizeof(ctx));
     return true;
 }
 
@@ -300,6 +304,7 @@ dogecoin_bool raccoong_buff_mu(uint8_t out[RACCOONG_C_HASH_BYTES],
     }
     shake256_finalize(&ctx);
     shake256_squeeze(&ctx, out, RACCOONG_C_HASH_BYTES);
+    dogecoin_mem_zero(&ctx, sizeof(ctx));
     return true;
 }
 
@@ -457,12 +462,13 @@ static dogecoin_bool keygen_t_unrounded_inner(const uint8_t key[32],
     dogecoin_bool ok = false;
 
     // --- 1b. A = ExpandA(A_seed)  (already in NTT domain). ---
-    static polyr A[RACCOONG_K][RACCOONG_ELL];
+    polyr (*A)[RACCOONG_ELL] = dogecoin_malloc(sizeof(*A) * RACCOONG_K);
+    if (!A) return false;
     if (!raccoong_expand_a(A, A_seed_in)) goto cleanup;
 
     // --- 2. s ~ D_t^ell, e1 ~ D_t^k via sample_rounded(2^14, hdr8 + key).
-    static polyr s_poly[RACCOONG_ELL];
-    static polyr e1_poly[RACCOONG_K];
+    polyr s_poly[RACCOONG_ELL];
+    polyr e1_poly[RACCOONG_K];
     int64_t sample_buf[RACCOONG_N];
 
     uint8_t seed_buf[8 + 32];
@@ -495,13 +501,13 @@ static dogecoin_bool keygen_t_unrounded_inner(const uint8_t key[32],
     }
 
     // --- 3. t := A * s + e1   (no rshift). ---
-    static polyr s_ntt[RACCOONG_ELL];
+    polyr s_ntt[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) {
         polyr_copy(&s_ntt[i], &s_poly[i]);
     }
     if (!raccoong_vec_ntt(s_ntt, RACCOONG_ELL)) goto cleanup_with_sntt;
 
-    static polyr t_ntt[RACCOONG_K];
+    polyr t_ntt[RACCOONG_K];
     if (!raccoong_mul_mat_vec_ntt(t_ntt,
                                   (const polyr (*)[RACCOONG_ELL])A,
                                   s_ntt)) goto cleanup_with_sntt;
@@ -517,12 +523,12 @@ cleanup_locals:
     dogecoin_mem_zero(sample_buf, sizeof(sample_buf));
     dogecoin_mem_zero(seed_buf, sizeof(seed_buf));
 cleanup:
-    // Wipe secret-derived BSS slots. A depends only on the public A_seed and
-    // is left intact. s_poly, e1_poly, s_ntt and t_ntt (the pre-addition
+    // Wipe secret-derived scratch. s_poly, e1_poly, s_ntt and t_ntt (the pre-addition
     // intermediate A·s, which together with the public t reveals e1) are all
     // secret-derived and must be cleared.
     dogecoin_mem_zero(s_poly, sizeof(s_poly));
     dogecoin_mem_zero(e1_poly, sizeof(e1_poly));
+    dogecoin_free(A);
     return ok;
 }
 
@@ -609,6 +615,7 @@ static dogecoin_bool deserialize_sk_into(const uint8_t* sk, size_t sk_len,
                                          polyr t_out[RACCOONG_K],
                                          polyr s_out[RACCOONG_ELL]);
 static dogecoin_bool hd_derive_tweak_seed(uint8_t tweak_seed_out[32],
+                                          uint8_t child_chaincode_out[32],
                                           const uint8_t* parent_pk, size_t parent_pk_len,
                                           const uint8_t* parent_sk, size_t parent_sk_len,
                                           const uint8_t chaincode[32],
@@ -686,8 +693,8 @@ dogecoin_bool thrc_keygen_from_seed(const uint8_t seed[32],
     dogecoin_mem_zero(&drbg, sizeof(drbg));
 
     uint8_t A_seed[RACCOONG_A_SEED_BYTES];
-    static polyr t_vec[RACCOONG_K];
-    static polyr s_vec[RACCOONG_ELL];
+    polyr t_vec[RACCOONG_K];
+    polyr s_vec[RACCOONG_ELL];
 
     if (!raccoong_keygen_t_unrounded(key, A_seed, t_vec, s_vec)) {
         dogecoin_mem_zero(key, sizeof(key));
@@ -857,30 +864,19 @@ dogecoin_bool raccoong_deserialize_signature(
 #include <dogecoin/random.h>
 
 /* B2_z bound for kappa=128, max_derivation_depth=1000 (upstream
- * `_compute_b2_bound`).  Computed at first use; the formula is purely
- * deterministic so any caller observes the same value. */
+ * `_compute_b2_bound`). */
 static double raccoong_b2_bound(void)
 {
-    static int initialized = 0;
-    static double b2;
-    if (!initialized) {
-        const double sqrt_depth = sqrt(1000.0);
-        const double sigma_t    = ldexp(1.0, RACCOONG_LG_ST);   /* 2^7  */
-        const double sigma_w    = ldexp(1.0, RACCOONG_LG_SWT);  /* 2^40 */
-        const double n_kp_ell   = (double)RACCOONG_N *
-                                  (double)(RACCOONG_K + RACCOONG_ELL);
-        const double n_k        = (double)RACCOONG_N * (double)RACCOONG_K;
-        const double term1      = exp(0.25) *
-            ((double)RACCOONG_TAU * sigma_t * sqrt_depth + sigma_w) *
-            sqrt(n_kp_ell);
-        const double term2      =
-            ((double)RACCOONG_TAU * ldexp(1.0, RACCOONG_NU_T) +
-             ldexp(1.0, RACCOONG_NU_W + 1u)) *
-            sqrt(n_k);
-        b2 = term1 + term2;
-        initialized = 1;
-    }
-    return b2;
+    const double sqrt_depth = sqrt(1000.0);
+    const double sigma_t = ldexp(1.0, RACCOONG_LG_ST);
+    const double sigma_w = ldexp(1.0, RACCOONG_LG_SWT);
+    const double n_kp_ell = (double)RACCOONG_N * (double)(RACCOONG_K + RACCOONG_ELL);
+    const double n_k = (double)RACCOONG_N * (double)RACCOONG_K;
+    const double term1 = exp(0.25) *
+        ((double)RACCOONG_TAU * sigma_t * sqrt_depth + sigma_w) * sqrt(n_kp_ell);
+    const double term2 = ((double)RACCOONG_TAU * ldexp(1.0, RACCOONG_NU_T) +
+                          ldexp(1.0, RACCOONG_NU_W + 1u)) * sqrt(n_k);
+    return term1 + term2;
 }
 
 // Round-half-up shift to the q_w domain: out[i] = ((x + 2^(nu-1)) >> nu) % q_w.
@@ -966,12 +962,13 @@ static dogecoin_bool sample_w_gaussian(polyr* dst, char ds,
     if (!gaussian_sample_seed(sample_buf, RACCOONG_N,
                               RACCOONG_LG_SIGMA_W2,
                               seed_buf, sizeof(seed_buf))) {
-        memset(seed_buf, 0, sizeof(seed_buf));
+        dogecoin_mem_zero(seed_buf, sizeof(seed_buf));
+        dogecoin_mem_zero(sample_buf, sizeof(sample_buf));
         return false;
     }
-    memset(seed_buf, 0, sizeof(seed_buf));
+    dogecoin_mem_zero(seed_buf, sizeof(seed_buf));
     polyr_load_signed(dst, sample_buf);
-    memset(sample_buf, 0, sizeof(sample_buf));
+    dogecoin_mem_zero(sample_buf, sizeof(sample_buf));
     return true;
 }
 
@@ -1031,12 +1028,13 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
     dogecoin_bool ok = false;
 
     // --- 0. ExpandA.
-    static polyr A_ntt[RACCOONG_K][RACCOONG_ELL];
+    polyr (*A_ntt)[RACCOONG_ELL] = dogecoin_malloc(sizeof(*A_ntt) * RACCOONG_K);
+    if (!A_ntt) return false;
     if (!raccoong_expand_a(A_ntt, A_seed)) goto cleanup;
 
     // --- 1. r ~ D_w^ell,  e2 ~ D_w^k  (sigma_w^2 = 2^80).
-    static polyr r_vec[RACCOONG_ELL];
-    static polyr e2_vec[RACCOONG_K];
+    polyr r_vec[RACCOONG_ELL];
+    polyr e2_vec[RACCOONG_K];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) {
         if (!sample_w_gaussian(&r_vec[i], 'r', (uint8_t)i, 0, master_random)) {
             goto cleanup;
@@ -1049,22 +1047,22 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
     }
 
     // --- 2. w = [A * r + e2]_nu_w   (mod q_w).
-    static polyr r_ntt[RACCOONG_ELL];
+    polyr r_ntt[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) polyr_copy(&r_ntt[i], &r_vec[i]);
     if (!raccoong_vec_ntt(r_ntt, RACCOONG_ELL)) goto cleanup;
 
-    static polyr w_vec[RACCOONG_K];
+    polyr w_vec[RACCOONG_K];
     if (!raccoong_mul_mat_vec_ntt(w_vec,
                                   (const polyr (*)[RACCOONG_ELL])A_ntt,
                                   r_ntt)) goto cleanup;
     if (!raccoong_vec_intt(w_vec, RACCOONG_K)) goto cleanup;
     if (!raccoong_vec_add(w_vec, w_vec, e2_vec, RACCOONG_K)) goto cleanup;
 
-    static uint16_t w_qw[RACCOONG_K][RACCOONG_N];
+    uint16_t w_qw[RACCOONG_K][RACCOONG_N];
     for (unsigned i = 0; i < RACCOONG_K; ++i) rshift_to_qw(w_qw[i], &w_vec[i]);
 
     // --- 3. c_hash = H(mu, w_qw);  c = chal_poly(c_hash);  c_ntt = NTT(c).
-    static uint64_t hash_flat[RACCOONG_K * RACCOONG_N];
+    uint64_t hash_flat[RACCOONG_K * RACCOONG_N];
     qw_vec_to_u64(hash_flat, (const uint16_t (*)[RACCOONG_N])w_qw);
     if (!raccoong_hash_vec(c_hash_out, 'H', mu, RACCOONG_C_HASH_BYTES,
                            hash_flat, (size_t)RACCOONG_K * RACCOONG_N)) {
@@ -1084,7 +1082,7 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
     }
 
     // --- 4. z_ntt = c_ntt * NTT(s) + r_ntt;  z = INTT(z_ntt).
-    static polyr s_ntt[RACCOONG_ELL];
+    polyr s_ntt[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) polyr_copy(&s_ntt[i], &s[i]);
     if (!raccoong_vec_ntt(s_ntt, RACCOONG_ELL)) {
         dogecoin_mem_zero(c, sizeof(c));
@@ -1092,7 +1090,7 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
         goto cleanup;
     }
 
-    static polyr z_ntt[RACCOONG_ELL];
+    polyr z_ntt[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) {
         if (!polyr_mul_pointwise(&z_ntt[i], &c_ntt, &s_ntt[i])) {
             dogecoin_mem_zero(c, sizeof(c));
@@ -1105,7 +1103,7 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
             goto cleanup;
         }
     }
-    static polyr z_vec[RACCOONG_ELL];
+    polyr z_vec[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) polyr_copy(&z_vec[i], &z_ntt[i]);
     if (!raccoong_vec_intt(z_vec, RACCOONG_ELL)) {
         dogecoin_mem_zero(c, sizeof(c));
@@ -1114,7 +1112,7 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
     }
 
     // --- 5. y = [A * z_ntt - 2^nu_t · c_ntt · NTT(t)]_nu_w.
-    static polyr y_vec[RACCOONG_K];
+    polyr y_vec[RACCOONG_K];
     if (!raccoong_mul_mat_vec_ntt(y_vec,
                                   (const polyr (*)[RACCOONG_ELL])A_ntt,
                                   z_ntt)) {
@@ -1122,7 +1120,7 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
         dogecoin_mem_zero(&c_ntt, sizeof(c_ntt));
         goto cleanup;
     }
-    static polyr t_shift[RACCOONG_K];
+    polyr t_shift[RACCOONG_K];
     // HD-wallet variant: round t to nu_t first, then shift back.
     for (unsigned i = 0; i < RACCOONG_K; ++i) {
         round_and_lshift_nu_t(&t_shift[i], &t[i]);
@@ -1153,7 +1151,7 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
         dogecoin_mem_zero(&tmp, sizeof(tmp));
         goto cleanup;
     }
-    static uint16_t y_qw[RACCOONG_K][RACCOONG_N];
+    uint16_t y_qw[RACCOONG_K][RACCOONG_N];
     for (unsigned i = 0; i < RACCOONG_K; ++i) rshift_to_qw(y_qw[i], &y_vec[i]);
 
     // --- 6. h = w_qw - y_qw  (mod q_w);  then center to [-q_w/2, q_w/2).
@@ -1180,9 +1178,7 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
     ok = true;
 
 cleanup:
-    // Wipe every BSS slot that may carry secret-derived residue. Buffers
-    // derived solely from public inputs (A_ntt, w_qw, y_vec, y_qw, t_shift,
-    // hash_flat) are not zeroized because they cannot leak the secret r/s.
+    // Wipe scratch that may contain secret-derived intermediates.
     dogecoin_mem_zero(r_vec, sizeof(r_vec));
     dogecoin_mem_zero(e2_vec, sizeof(e2_vec));
     dogecoin_mem_zero(r_ntt, sizeof(r_ntt));
@@ -1190,6 +1186,11 @@ cleanup:
     dogecoin_mem_zero(s_ntt, sizeof(s_ntt));
     dogecoin_mem_zero(z_ntt, sizeof(z_ntt));
     dogecoin_mem_zero(z_vec, sizeof(z_vec));
+    dogecoin_mem_zero(w_qw, sizeof(w_qw));
+    dogecoin_mem_zero(hash_flat, sizeof(hash_flat));
+    dogecoin_mem_zero(y_vec, sizeof(y_vec));
+    dogecoin_mem_zero(y_qw, sizeof(y_qw));
+    dogecoin_free(A_ntt);
     return ok;
 }
 
@@ -1223,18 +1224,26 @@ static dogecoin_bool thrc_verify_internal(const uint8_t A_seed[RACCOONG_A_SEED_B
     if (!ntt_forward(&c_ntt)) return false;
 
     // --- 2. w = [A z_ntt - 2^nu_t c_ntt NTT(t)]_nu_w + h  (mod q_w).
-    static polyr A_ntt[RACCOONG_K][RACCOONG_ELL];
-    if (!raccoong_expand_a(A_ntt, A_seed)) return false;
+    polyr (*A_ntt)[RACCOONG_ELL] = dogecoin_malloc(sizeof(*A_ntt) * RACCOONG_K);
+    if (!A_ntt) return false;
+    if (!raccoong_expand_a(A_ntt, A_seed)) {
+        dogecoin_free(A_ntt);
+        return false;
+    }
 
-    static polyr z_ntt[RACCOONG_ELL];
+    polyr z_ntt[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) polyr_copy(&z_ntt[i], &z[i]);
-    if (!raccoong_vec_ntt(z_ntt, RACCOONG_ELL)) return false;
+    if (!raccoong_vec_ntt(z_ntt, RACCOONG_ELL)) {
+        dogecoin_free(A_ntt);
+        return false;
+    }
 
-    static polyr w_vec[RACCOONG_K];
-    if (!raccoong_mul_mat_vec_ntt(w_vec,
-                                  (const polyr (*)[RACCOONG_ELL])A_ntt,
-                                  z_ntt)) return false;
-    static polyr t_shift[RACCOONG_K];
+    polyr w_vec[RACCOONG_K];
+    dogecoin_bool matrix_ok = raccoong_mul_mat_vec_ntt(
+        w_vec, (const polyr (*)[RACCOONG_ELL])A_ntt, z_ntt);
+    dogecoin_free(A_ntt);
+    if (!matrix_ok) return false;
+    polyr t_shift[RACCOONG_K];
     // HD-wallet variant: round t to nu_t first, then shift back.
     for (unsigned i = 0; i < RACCOONG_K; ++i) {
         round_and_lshift_nu_t(&t_shift[i], &t[i]);
@@ -1247,9 +1256,9 @@ static dogecoin_bool thrc_verify_internal(const uint8_t A_seed[RACCOONG_A_SEED_B
     }
     if (!raccoong_vec_intt(w_vec, RACCOONG_K)) return false;
 
-    static uint16_t w_qw[RACCOONG_K][RACCOONG_N];
+    uint16_t w_qw[RACCOONG_K][RACCOONG_N];
     const int32_t Qw = (int32_t)RACCOONG_Q_W;
-    static uint16_t h_unsigned[RACCOONG_K][RACCOONG_N];
+    uint16_t h_unsigned[RACCOONG_K][RACCOONG_N];
     for (unsigned i = 0; i < RACCOONG_K; ++i) {
         rshift_to_qw(w_qw[i], &w_vec[i]);
         for (size_t j = 0; j < RACCOONG_N; ++j) {
@@ -1263,7 +1272,7 @@ static dogecoin_bool thrc_verify_internal(const uint8_t A_seed[RACCOONG_A_SEED_B
         }
     }
 
-    static uint64_t hash_flat[RACCOONG_K * RACCOONG_N];
+    uint64_t hash_flat[RACCOONG_K * RACCOONG_N];
     qw_vec_to_u64(hash_flat, (const uint16_t (*)[RACCOONG_N])w_qw);
     uint8_t c_hash2[RACCOONG_C_HASH_BYTES];
     if (!raccoong_hash_vec(c_hash2, 'H', mu, RACCOONG_C_HASH_BYTES,
@@ -1305,8 +1314,8 @@ dogecoin_bool thrc_sign_with_random(const uint8_t* sk, size_t sk_len,
 
     // Deserialize sk = (A_seed, t, s).
     uint8_t A_seed[RACCOONG_A_SEED_BYTES];
-    static polyr t_vec[RACCOONG_K];
-    static polyr s_vec[RACCOONG_ELL];
+    polyr t_vec[RACCOONG_K];
+    polyr s_vec[RACCOONG_ELL];
     if (!deserialize_sk_into(sk, sk_len, A_seed, t_vec, s_vec)) goto out;
 
     // BUFF: tr = H(pk); mu = H(tr || msg).  pk = first PK_BYTES of sk.
@@ -1316,8 +1325,8 @@ dogecoin_bool thrc_sign_with_random(const uint8_t* sk, size_t sk_len,
     if (!raccoong_buff_mu(mu, tr, msg, msg_len)) goto out;
 
     uint8_t c_hash[RACCOONG_C_HASH_BYTES];
-    static polyr z_vec[RACCOONG_ELL];
-    static int16_t h_signed[RACCOONG_K][RACCOONG_N];
+    polyr z_vec[RACCOONG_ELL];
+    int16_t h_signed[RACCOONG_K][RACCOONG_N];
     if (!thrc_sign_internal(c_hash, z_vec, h_signed,
                             A_seed, t_vec, s_vec, mu, master_random)) {
         goto out;
@@ -1335,7 +1344,7 @@ dogecoin_bool thrc_sign_with_random(const uint8_t* sk, size_t sk_len,
 out:
     // s_vec is secret and must always be wiped. z_vec / h_signed are the
     // public signature components; clearing them avoids leaving correlated
-    // intermediate material in BSS between calls. t_vec, A_seed, tr, mu and
+    // intermediate material on the stack. t_vec, A_seed, tr, mu and
     // c_hash are all public.
     dogecoin_mem_zero(s_vec, sizeof(s_vec));
     dogecoin_mem_zero(z_vec, sizeof(z_vec));
@@ -1361,13 +1370,17 @@ dogecoin_bool thrc_sign(const uint8_t* sk, size_t sk_len,
                         const uint8_t* msg, size_t msg_len,
                         uint8_t* sig_out, size_t* sig_len_inout)
 {
+    if (!sk || sk_len != RACCOONG_SK_BYTES || (msg_len && !msg) ||
+        !sig_out || !sig_len_inout || *sig_len_inout < RACCOONG_SIG_BYTES)
+        return false;
+
     uint8_t master_random[RACCOONG_KG_SEED_BYTES];
     if (!dogecoin_random_bytes(master_random, sizeof(master_random), 0)) {
+        dogecoin_mem_zero(master_random, sizeof(master_random));
         return false;
     }
     dogecoin_bool ok = thrc_sign_with_random(sk, sk_len, msg, msg_len,
-                                             master_random,
-                                             sig_out, sig_len_inout);
+                                             master_random, sig_out, sig_len_inout);
     dogecoin_mem_zero(master_random, sizeof(master_random));
     return ok;
 }
@@ -1394,12 +1407,12 @@ dogecoin_bool thrc_verify(const uint8_t* pk, size_t pk_len,
     if (sig_len != RACCOONG_SIG_BYTES) return false;
 
     uint8_t A_seed[RACCOONG_A_SEED_BYTES];
-    static polyr t_vec[RACCOONG_K];
+    polyr t_vec[RACCOONG_K];
     if (!deserialize_pk_into(pk, pk_len, A_seed, t_vec)) return false;
 
     uint8_t c_hash[RACCOONG_C_HASH_BYTES];
-    static polyr z_vec[RACCOONG_ELL];
-    static int16_t h_signed[RACCOONG_K][RACCOONG_N];
+    polyr z_vec[RACCOONG_ELL];
+    int16_t h_signed[RACCOONG_K][RACCOONG_N];
     if (!raccoong_deserialize_signature(c_hash, z_vec, h_signed,
                                         sig, sig_len)) {
         return false;
@@ -1433,17 +1446,20 @@ dogecoin_bool thrc_verify(const uint8_t* pk, size_t pk_len,
  * @param[in] child_pk_len Length of child_pk_out buffer.
  * @return true on success, false on invalid parameters or derivation failure.
  */
-dogecoin_bool thrc_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len,
+dogecoin_bool thrc_hd_derive_priv_with_chaincode(
+                                  const uint8_t* parent_sk, size_t parent_sk_len,
                                   const uint8_t* parent_pk, size_t parent_pk_len,
                                   const uint8_t chaincode[32],
                                   uint32_t index, dogecoin_bool hardened,
+                                  uint8_t child_chaincode_out[32],
                                   uint8_t* child_sk_out, size_t child_sk_len,
                                   uint8_t* child_pk_out, size_t child_pk_len)
 {
     if (!parent_sk || !parent_pk || !chaincode ||
-        !child_sk_out || !child_pk_out) {
+        !child_chaincode_out || !child_sk_out || !child_pk_out) {
         return false;
     }
+    if (index & 0x80000000u) return false;
     if (child_sk_len != RACCOONG_SK_BYTES) return false;
     if (child_pk_len != RACCOONG_PK_BYTES) return false;
 
@@ -1460,6 +1476,7 @@ dogecoin_bool thrc_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len
     polyr* tweak_s  = (polyr*)dogecoin_calloc(RACCOONG_ELL, sizeof(polyr));
     polyr* child_t  = (polyr*)dogecoin_calloc(RACCOONG_K, sizeof(polyr));
     polyr* child_s  = (polyr*)dogecoin_calloc(RACCOONG_ELL, sizeof(polyr));
+    uint8_t derived_chaincode[32] = {0};
     dogecoin_bool ok = false;
     if (!parent_t || !parent_s || !tweak_t || !tweak_s || !child_t || !child_s) {
         goto cleanup;
@@ -1476,13 +1493,14 @@ dogecoin_bool thrc_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len
         goto cleanup;
     }
 
-    // 2. tweak_seed = HMAC-SHA512(chaincode, tag || sha256(parent_key) || idx_BE)[:32]
+    // 2. HMAC-SHA512 yields both the tweak seed and the child chaincode.
     //    tag is 'p' for non-hardened (uses parent_pk hash) or 'S' for hardened
     //    (uses parent_sk hash). This mirrors the liboqs-side derive_hd_bytes
     //    domain separator tags.
     {
     uint8_t tweak_seed[32];
-    if (!hd_derive_tweak_seed(tweak_seed, parent_pk, parent_pk_len,
+    if (!hd_derive_tweak_seed(tweak_seed, derived_chaincode,
+                              parent_pk, parent_pk_len,
                               parent_sk, parent_sk_len, chaincode,
                               index, hardened)) {
         dogecoin_mem_zero(tweak_seed, sizeof(tweak_seed));
@@ -1526,6 +1544,7 @@ dogecoin_bool thrc_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len
 
     raccoong_serialize_pk(child_pk_out, parent_A_seed, child_t);
     raccoong_serialize_sk(child_sk_out, parent_A_seed, child_t, child_s);
+    memcpy(child_chaincode_out, derived_chaincode, sizeof(derived_chaincode));
     ok = true;
 
 cleanup:
@@ -1538,6 +1557,23 @@ cleanup:
     if (child_t)  { dogecoin_mem_zero(child_t,  RACCOONG_K   * sizeof(polyr)); dogecoin_free(child_t); }
     dogecoin_mem_zero(parent_A_seed, sizeof(parent_A_seed));
     dogecoin_mem_zero(parent_pk_A_seed, sizeof(parent_pk_A_seed));
+    dogecoin_mem_zero(derived_chaincode, sizeof(derived_chaincode));
+    return ok;
+}
+
+dogecoin_bool thrc_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len,
+                                  const uint8_t* parent_pk, size_t parent_pk_len,
+                                  const uint8_t chaincode[32],
+                                  uint32_t index, dogecoin_bool hardened,
+                                  uint8_t* child_sk_out, size_t child_sk_len,
+                                  uint8_t* child_pk_out, size_t child_pk_len)
+{
+    uint8_t child_chaincode[32];
+    dogecoin_bool ok = thrc_hd_derive_priv_with_chaincode(
+        parent_sk, parent_sk_len, parent_pk, parent_pk_len, chaincode,
+        index, hardened, child_chaincode, child_sk_out, child_sk_len,
+        child_pk_out, child_pk_len);
+    dogecoin_mem_zero(child_chaincode, sizeof(child_chaincode));
     return ok;
 }
 
@@ -1555,12 +1591,15 @@ cleanup:
  * @param[in] child_pk_len Length of child_pk_out buffer.
  * @return true on success, false on invalid parameters or derivation failure.
  */
-dogecoin_bool thrc_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
+dogecoin_bool thrc_hd_derive_pub_with_chaincode(
+                                 const uint8_t* parent_pk, size_t parent_pk_len,
                                  const uint8_t chaincode[32],
                                  uint32_t index,
+                                 uint8_t child_chaincode_out[32],
                                  uint8_t* child_pk_out, size_t child_pk_len)
 {
-    if (!parent_pk || !chaincode || !child_pk_out) return false;
+    if (!parent_pk || !chaincode || !child_chaincode_out || !child_pk_out)
+        return false;
     if (child_pk_len != RACCOONG_PK_BYTES) return false;
     // Hardened derivation needs the secret key.
     if (index & 0x80000000U) return false;
@@ -1569,6 +1608,7 @@ dogecoin_bool thrc_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
     polyr* parent_t = (polyr*)dogecoin_calloc(RACCOONG_K, sizeof(polyr));
     polyr* tweak_t  = (polyr*)dogecoin_calloc(RACCOONG_K, sizeof(polyr));
     polyr* child_t  = (polyr*)dogecoin_calloc(RACCOONG_K, sizeof(polyr));
+    uint8_t derived_chaincode[32] = {0};
     dogecoin_bool ok = false;
     if (!parent_t || !tweak_t || !child_t) {
         goto cleanup_pub;
@@ -1579,10 +1619,12 @@ dogecoin_bool thrc_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
 
     {
     uint8_t tweak_seed[32];
-    if (!hd_derive_tweak_seed(tweak_seed, parent_pk, parent_pk_len,
+    if (!hd_derive_tweak_seed(tweak_seed, derived_chaincode,
+                              parent_pk, parent_pk_len,
                               /*parent_sk=*/NULL, 0, chaincode,
                               index, /*hardened=*/false)) {
         dogecoin_mem_zero(tweak_seed, sizeof(tweak_seed));
+        dogecoin_mem_zero(derived_chaincode, sizeof(derived_chaincode));
         goto cleanup_pub;
     }
 
@@ -1592,6 +1634,7 @@ dogecoin_bool thrc_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
                               NULL, 0, NULL, 0)) {
         dogecoin_mem_zero(tweak_seed, sizeof(tweak_seed));
         dogecoin_mem_zero(drbg_seed, sizeof(drbg_seed));
+        dogecoin_mem_zero(derived_chaincode, sizeof(derived_chaincode));
         goto cleanup_pub;
     }
     dogecoin_mem_zero(tweak_seed, sizeof(tweak_seed));
@@ -1616,6 +1659,7 @@ dogecoin_bool thrc_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
     }
 
     raccoong_serialize_pk(child_pk_out, parent_A_seed, child_t);
+    memcpy(child_chaincode_out, derived_chaincode, sizeof(derived_chaincode));
     ok = true;
 
 cleanup_pub:
@@ -1623,6 +1667,20 @@ cleanup_pub:
     if (tweak_t)  { dogecoin_mem_zero(tweak_t,  RACCOONG_K * sizeof(polyr)); dogecoin_free(tweak_t); }
     if (child_t)  { dogecoin_mem_zero(child_t,  RACCOONG_K * sizeof(polyr)); dogecoin_free(child_t); }
     dogecoin_mem_zero(parent_A_seed, sizeof(parent_A_seed));
+    dogecoin_mem_zero(derived_chaincode, sizeof(derived_chaincode));
+    return ok;
+}
+
+dogecoin_bool thrc_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
+                                 const uint8_t chaincode[32],
+                                 uint32_t index,
+                                 uint8_t* child_pk_out, size_t child_pk_len)
+{
+    uint8_t child_chaincode[32];
+    dogecoin_bool ok = thrc_hd_derive_pub_with_chaincode(
+        parent_pk, parent_pk_len, chaincode, index, child_chaincode,
+        child_pk_out, child_pk_len);
+    dogecoin_mem_zero(child_chaincode, sizeof(child_chaincode));
     return ok;
 }
 
@@ -1726,6 +1784,7 @@ static dogecoin_bool deserialize_sk_into(const uint8_t* sk, size_t sk_len,
  * @return true on success, false on invalid inputs.
  */
 static dogecoin_bool hd_derive_tweak_seed(uint8_t tweak_seed_out[32],
+                                          uint8_t child_chaincode_out[32],
                                           const uint8_t* parent_pk, size_t parent_pk_len,
                                           const uint8_t* parent_sk, size_t parent_sk_len,
                                           const uint8_t chaincode[32],
@@ -1753,7 +1812,9 @@ static dogecoin_bool hd_derive_tweak_seed(uint8_t tweak_seed_out[32],
     uint8_t I[64];
     hmac_sha512(chaincode, 32, data, sizeof(data), I);
     memcpy(tweak_seed_out, I, 32);
-    memset(I, 0, sizeof(I));
-    memset(data, 0, sizeof(data));
+    memcpy(child_chaincode_out, I + 32, 32);
+    dogecoin_mem_zero(I, sizeof(I));
+    dogecoin_mem_zero(data, sizeof(data));
+    dogecoin_mem_zero(digest, sizeof(digest));
     return true;
 }

@@ -847,6 +847,45 @@ void test_bip37_merkleblock_vector()
     remove_all_maps();
 }
 
+void test_spv_full_block_merkle_authentication()
+{
+    const char* tx_hex =
+        "01000000"
+        "01"
+        "1111111111111111111111111111111111111111111111111111111111111111"
+        "00000000"
+        "00"
+        "ffffffff"
+        "01"
+        "0100000000000000"
+        "00"
+        "00000000";
+    uint8_t raw[256];
+    size_t raw_len = 0;
+    utils_hex_to_bin((char*)tx_hex, raw, strlen(tx_hex), &raw_len);
+
+    dogecoin_tx* tx = dogecoin_tx_new();
+    size_t consumed = 0;
+    u_assert_true(tx && dogecoin_tx_deserialize(raw, raw_len, tx, &consumed));
+    u_assert_int_eq(consumed, raw_len);
+
+    uint256_t merkle_root;
+    dogecoin_tx_hash(tx, merkle_root);
+    u_assert_true(dogecoin_spv_block_transactions_match_header(
+        raw, raw_len, 1, merkle_root));
+
+    uint256_t wrong_root;
+    memcpy(wrong_root, merkle_root, sizeof(wrong_root));
+    wrong_root[0] ^= 1;
+    u_assert_true(!dogecoin_spv_block_transactions_match_header(
+        raw, raw_len, 1, wrong_root));
+
+    raw[raw_len] = 0;
+    u_assert_true(!dogecoin_spv_block_transactions_match_header(
+        raw, raw_len + 1, 1, merkle_root));
+    dogecoin_tx_free(tx);
+}
+
 /* A header write must append no matter where the shared read cursor sits.
    Reads and writes use one FILE*, and a reopened DB is "r+b", so a write left
    at a reader's position overwrites live records instead of extending the log.

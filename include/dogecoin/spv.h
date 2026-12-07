@@ -34,10 +34,15 @@
 #include <dogecoin/headersdb.h>
 #include <dogecoin/net.h>
 #include <dogecoin/tx.h>
+#include <stddef.h>
 
 #define SPV_STATS_RING 4096
 
 LIBDOGECOIN_BEGIN_DECL
+
+LIBDOGECOIN_API dogecoin_bool dogecoin_spv_block_transactions_match_header(
+    const uint8_t* serialized_txs, size_t serialized_txs_len, uint32_t tx_count,
+    const uint256_t expected_merkle_root);
 
 enum SPV_CLIENT_STATE {
     SPV_HEADER_SYNC_FLAG        = (1 << 0),

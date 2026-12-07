@@ -32,6 +32,7 @@
 #include <stdint.h>
 #include <dogecoin/dogecoin.h>
 #include <dogecoin/cstr.h>
+#include <dogecoin/key.h>
 #include <dogecoin/tx.h>
 
 LIBDOGECOIN_BEGIN_DECL
@@ -40,6 +41,76 @@ LIBDOGECOIN_BEGIN_DECL
 #define DOGECOIN_PQC_CARRIER_CHUNK_MAX 520
 #define DOGECOIN_PQC_CARRIER_HDR_LEN 8
 #define DOGECOIN_PQC_CARRIER_TAG_LEN 8
+#define DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX 445
+#define DOGECOIN_PQC_CARRIER_V2_REDEEM_LEN 211
+
+/* Parsed pointers remain valid only while the caller's scriptSig is alive.
+ * Parsing checks the template and data hashes, not
+ * the ECDSA signature, prevout, transaction, or PQ signature. */
+#ifndef DOGECOIN_PQC_CARRIER_V2_PART_DEFINED
+#define DOGECOIN_PQC_CARRIER_V2_PART_DEFINED
+typedef struct {
+    uint8_t tag[8];
+    uint8_t part_index, part_total, restore_index;
+    uint16_t pk_len, full_len;
+    const uint8_t* chunks[3];
+    size_t chunk_len[3];
+    const uint8_t* signature;
+    size_t signature_len;
+    uint8_t sender_pubkey[33];
+} dogecoin_pqc_carrier_v2_part;
+#endif
+
+/* Construct the per-part P2SH redeem script before signing TX_R. */
+LIBDOGECOIN_API dogecoin_bool dogecoin_pqc_carrier_v2_redeem(
+    const dogecoin_pqc_carrier_v2_part* part, cstring** out_redeem);
+
+/* Assemble or parse a signed push-only scriptSig. The signature must end in
+ * SIGHASH_ALL; these functions do not verify its ECDSA validity. */
+LIBDOGECOIN_API dogecoin_bool dogecoin_pqc_carrier_v2_scriptsig(
+    const dogecoin_pqc_carrier_v2_part* part, cstring** out_scriptsig);
+LIBDOGECOIN_API dogecoin_bool dogecoin_pqc_carrier_v2_parse(
+    const cstring* scriptsig, dogecoin_pqc_carrier_v2_part* out_part);
+
+/* Build a committed TX_C from its unsigned TX_BASE. Input 0's P2PKH prevout
+ * script must be supplied from a trusted source; the generated PQ signature
+ * must bind that TX_BASE using SIGHASH_ALL. */
+LIBDOGECOIN_API dogecoin_bool dogecoin_pqc_carrier_v2_build_commit_tx(
+    const dogecoin_tx* tx_base, const cstring* input0_prevout_script,
+    const uint8_t tag4[4], uint8_t restore_index, uint64_t carrier_value,
+    const dogecoin_pubkey* sender_pubkey,
+    const uint8_t* pq_public_key, size_t pq_public_key_len,
+    const uint8_t* pq_signature, size_t pq_signature_len,
+    dogecoin_tx** out_txc);
+
+/* Fill and sign a TX_R template with all carrier reveals. TX_C must already
+ * be fully signed and the caller must authenticate input0_prevout_script. */
+LIBDOGECOIN_API dogecoin_bool dogecoin_pqc_carrier_v2_build_reveal_tx(
+    const dogecoin_tx* txc, const dogecoin_tx* txr_template,
+    const cstring* input0_prevout_script, const uint8_t tag4[4], uint8_t restore_index,
+    const dogecoin_key* sender_key,
+    const uint8_t* pq_public_key, size_t pq_public_key_len,
+    const uint8_t* pq_signature, size_t pq_signature_len,
+    dogecoin_tx** out_txr);
+
+/* Reassemble a v2 reveal and derive commitment32; validates part metadata and
+ * exactly one complete part set, but does not validate transaction outpoints. */
+LIBDOGECOIN_API dogecoin_bool dogecoin_pqc_carrier_v2_extract(
+    const dogecoin_tx* txr, uint8_t out_tag4[4],
+    uint8_t** out_public_key, size_t* out_public_key_len,
+    uint8_t** out_signature, size_t* out_signature_len,
+    uint8_t out_commitment[32]);
+
+/* Verify a complete v2 reveal. The caller must authenticate both transactions,
+ * their block positions, and input0_prevout_script against the chain. This function
+ * does not supply SPV inclusion or unspent-output proofs. Requires an enabled
+ * PQ backend and initialized ECC context. */
+LIBDOGECOIN_API dogecoin_bool dogecoin_pqc_carrier_v2_verify(
+    const dogecoin_tx* txc, const dogecoin_tx* txr,
+    const cstring* input0_prevout_script,
+    uint32_t txc_height, uint32_t txc_position,
+    uint32_t txr_height, uint32_t txr_position,
+    uint8_t out_sighash[32]);
 
 /* P2PKH scriptSig length bounds for PQC sighash derivation.
    A valid P2PKH scriptSig is: <push DER_sig+hashtype> <push compressed_pubkey>
@@ -64,7 +135,8 @@ typedef enum {
 } dogecoin_pqc_algo_t;
 
 /*
- * Build the OP_DROP-based redeem script for PQC carrier P2SH outputs.
+ * Build the legacy OP_DROP-based redeem script for PQC carrier P2SH outputs.
+ * These outputs are anyone-can-spend and must not be used to protect funds.
  */
 LIBDOGECOIN_API dogecoin_bool dogecoin_pqc_carrier_build_redeemscript(cstring** out_redeem);
 
@@ -126,8 +198,9 @@ LIBDOGECOIN_API dogecoin_bool dogecoin_pqc_carrier_extract_scriptsig(
     size_t* carrier_buf_len);
 
 /*
- * Phase 2: verify a PQC carrier reveal by reconstructing TX_BASE from raw TX_C
- * bytes, deriving the sighash32, and verifying the PQC signature over it.
+ * Verify a legacy PQC signature using a heuristic TX_BASE reconstruction.
+ * This does not authenticate the input prevout or verify carrier linkage and
+ * must not be treated as proof of a valid reveal.
  * out_sighash receives the computed sighash (zeroed on failure).
  * Returns true iff the signature is valid.
  */

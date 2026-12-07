@@ -923,6 +923,8 @@ void dogecoin_tx_copy(dogecoin_tx* dest, const dogecoin_tx* src);
 int dogecoin_tx_deserialize(const unsigned char* tx_serialized, size_t inlen, dogecoin_tx* tx, size_t* consumed_length);
 /* compute transaction hash */
 void dogecoin_tx_hash(const dogecoin_tx* tx, uint256_t hashout);
+dogecoin_bool dogecoin_tx_sighash32(const dogecoin_tx* tx, const cstring* script_pubkey,
+                                    size_t input_index, int hash_type, uint8_t out32[32]);
 /* return whether transaction is coinbase */
 dogecoin_bool dogecoin_tx_is_coinbase(dogecoin_tx* tx);
 /* add a p2pkh output for an address */
@@ -1007,6 +1009,56 @@ dogecoin_bool  dogecoin_psbt_is_finalized(const dogecoin_psbt* psbt);
 #define DOGECOIN_PQC_CARRIER_CHUNK_MAX  520
 #define DOGECOIN_PQC_CARRIER_HDR_LEN    8
 #define DOGECOIN_PQC_CARRIER_TAG_LEN    8
+#define DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX 445
+#define DOGECOIN_PQC_CARRIER_V2_REDEEM_LEN 211
+
+#ifndef DOGECOIN_PQC_CARRIER_V2_PART_DEFINED
+#define DOGECOIN_PQC_CARRIER_V2_PART_DEFINED
+typedef struct {
+    uint8_t tag[8];
+    uint8_t part_index, part_total, restore_index;
+    uint16_t pk_len, full_len;
+    const uint8_t* chunks[3];
+    size_t chunk_len[3];
+    const uint8_t* signature;
+    size_t signature_len;
+    uint8_t sender_pubkey[33];
+} dogecoin_pqc_carrier_v2_part;
+#endif
+
+/* Parsing checks the template and data hashes, not signatures or prevouts.
+   Parsed pointers remain valid only while the supplied scriptSig is alive. */
+dogecoin_bool dogecoin_pqc_carrier_v2_redeem(
+    const dogecoin_pqc_carrier_v2_part* part, cstring** out_redeem);
+dogecoin_bool dogecoin_pqc_carrier_v2_scriptsig(
+    const dogecoin_pqc_carrier_v2_part* part, cstring** out_scriptsig);
+dogecoin_bool dogecoin_pqc_carrier_v2_parse(
+    const cstring* scriptsig, dogecoin_pqc_carrier_v2_part* out_part);
+dogecoin_bool dogecoin_pqc_carrier_v2_build_commit_tx(
+    const dogecoin_tx* tx_base, const cstring* input0_prevout_script,
+    const uint8_t tag4[4], uint8_t restore_index, uint64_t carrier_value,
+    const dogecoin_pubkey* sender_pubkey, const uint8_t* pq_public_key,
+    size_t pq_public_key_len, const uint8_t* pq_signature, size_t pq_signature_len,
+    dogecoin_tx** out_txc);
+dogecoin_bool dogecoin_pqc_carrier_v2_build_reveal_tx(
+    const dogecoin_tx* txc, const dogecoin_tx* txr_template,
+    const cstring* input0_prevout_script, const uint8_t tag4[4],
+    uint8_t restore_index, const dogecoin_key* sender_key,
+    const uint8_t* pq_public_key, size_t pq_public_key_len,
+    const uint8_t* pq_signature, size_t pq_signature_len,
+    dogecoin_tx** out_txr);
+dogecoin_bool dogecoin_pqc_carrier_v2_extract(
+    const dogecoin_tx* txr, uint8_t out_tag4[4],
+    uint8_t** out_public_key, size_t* out_public_key_len,
+    uint8_t** out_signature, size_t* out_signature_len,
+    uint8_t out_commitment[32]);
+/* Callers must authenticate both transactions, their block positions and the
+   input-0 prevout script against the chain. Requires an initialized ECC context
+   and an enabled PQ backend. */
+dogecoin_bool dogecoin_pqc_carrier_v2_verify(
+    const dogecoin_tx* txc, const dogecoin_tx* txr, const cstring* input0_prevout_script,
+    uint32_t txc_height, uint32_t txc_position, uint32_t txr_height, uint32_t txr_position,
+    uint8_t out_sighash[32]);
 
 /* P2PKH scriptSig length bounds used during PQC sighash derivation. */
 #define DOGECOIN_PQC_MIN_P2PKH_SCRIPTSIG_LEN 106
@@ -1088,8 +1140,8 @@ dogecoin_bool dogecoin_pqc_carrier_extract_scriptsig(
     uint8_t** carrier_buf,
     size_t* carrier_buf_len);
 
-/* Verify a PQC carrier reveal by reconstructing TX_BASE from raw TX_C bytes,
-   deriving the sighash32, and verifying the PQC signature over it. */
+/* Verify a legacy signature using a heuristic TX_BASE reconstruction.
+   This does not authenticate the input prevout or verify carrier linkage. */
 dogecoin_bool dogecoin_pqc_carrier_verify_reveal(
     dogecoin_pqc_algo_t algo,
     const uint8_t* txc_raw,
@@ -1108,10 +1160,13 @@ dogecoin_bool dogecoin_falcon512_commit_bytes(const uint8_t* pk, size_t pk_len, 
 dogecoin_bool dogecoin_tx_add_falcon512_commit(dogecoin_tx* tx, const uint8_t commit32[DOGECOIN_PQC_FALCON_COMMIT_LEN]);
 dogecoin_bool dogecoin_tx_extract_falcon512_commit(const dogecoin_tx* tx, uint8_t out_commit32[DOGECOIN_PQC_FALCON_COMMIT_LEN]);
 
-/* Dilithium2 (requires USE_LIBOQS).  Caller must free pk, sk and sig with dogecoin_free(). */
+/* Dilithium2 (ML-DSA-44; requires USE_LIBOQS); sign/verify use an empty
+   context. Caller must free pk, sk and sig with dogecoin_free(). */
 dogecoin_bool dogecoin_dilithium2_keypair(uint8_t** pk, size_t* pk_len, uint8_t** sk, size_t* sk_len);
 dogecoin_bool dogecoin_dilithium2_sign(const uint8_t* sk, size_t sk_len, const uint8_t* msg, size_t msg_len, uint8_t** sig, size_t* sig_len);
 dogecoin_bool dogecoin_dilithium2_verify(const uint8_t* pk, size_t pk_len, const uint8_t* msg, size_t msg_len, const uint8_t* sig, size_t sig_len);
+dogecoin_bool dogecoin_mldsa44_phase1_sign(const uint8_t* sk, size_t sk_len, const uint8_t* msg, size_t msg_len, uint8_t** sig, size_t* sig_len);
+dogecoin_bool dogecoin_mldsa44_phase1_verify(const uint8_t* pk, size_t pk_len, const uint8_t* msg, size_t msg_len, const uint8_t* sig, size_t sig_len);
 dogecoin_bool dogecoin_dilithium2_commit_bytes(const uint8_t* pk, size_t pk_len, const uint8_t* signature, size_t signature_len, uint8_t commit32[DOGECOIN_PQC_DILITHIUM_COMMIT_LEN]);
 dogecoin_bool dogecoin_tx_add_dilithium2_commit(dogecoin_tx* tx, const uint8_t commit32[DOGECOIN_PQC_DILITHIUM_COMMIT_LEN]);
 dogecoin_bool dogecoin_tx_extract_dilithium2_commit(const dogecoin_tx* tx, uint8_t out_commit32[DOGECOIN_PQC_DILITHIUM_COMMIT_LEN]);
@@ -1125,7 +1180,11 @@ dogecoin_bool dogecoin_raccoong44_commit_bytes(const uint8_t* pk, size_t pk_len,
 dogecoin_bool dogecoin_tx_add_raccoong44_commit(dogecoin_tx* tx, const uint8_t commit32[DOGECOIN_PQC_RACCOON_COMMIT_LEN]);
 dogecoin_bool dogecoin_tx_extract_raccoong44_commit(const dogecoin_tx* tx, uint8_t out_commit32[DOGECOIN_PQC_RACCOON_COMMIT_LEN]);
 
-/* Derive Raccoon-G-44 child secret + public key from parent (BIP32-style). */
+/*
+ * Experimental BIP32-style private derivation; index must be below
+ * 0x80000000. As in BIP32, disclosure of a non-hardened child secret and its
+ * chaincode permits recovery of the parent secret.
+ */
 dogecoin_bool dogecoin_raccoong44_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len,
                                                  const uint8_t* parent_pk, size_t parent_pk_len,
                                                  const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
@@ -1133,10 +1192,25 @@ dogecoin_bool dogecoin_raccoong44_hd_derive_priv(const uint8_t* parent_sk, size_
                                                  uint8_t** child_sk, size_t* child_sk_len,
                                                  uint8_t** child_pk, size_t* child_pk_len);
 
-/* Derive Raccoon-G-44 child public key from parent public key (non-hardened only). */
+dogecoin_bool dogecoin_raccoong44_hd_derive_priv_with_chaincode(
+                                                 const uint8_t* parent_sk, size_t parent_sk_len,
+                                                 const uint8_t* parent_pk, size_t parent_pk_len,
+                                                 const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                 uint32_t index, dogecoin_bool hardened,
+                                                 uint8_t child_chaincode_out[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                 uint8_t** child_sk, size_t* child_sk_len,
+                                                 uint8_t** child_pk, size_t* child_pk_len);
+
+/* Public non-hardened derivation; hardened indices are not supported. */
 dogecoin_bool dogecoin_raccoong44_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
                                                 const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
                                                 uint32_t index,
+                                                uint8_t** child_pk, size_t* child_pk_len);
+dogecoin_bool dogecoin_raccoong44_hd_derive_pub_with_chaincode(
+                                                const uint8_t* parent_pk, size_t parent_pk_len,
+                                                const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                uint32_t index,
+                                                uint8_t child_chaincode_out[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
                                                 uint8_t** child_pk, size_t* child_pk_len);
 
 /* Zero-Knowledge Proof (ZK) Carrier API: Groth16 / PLONK / STARK payload

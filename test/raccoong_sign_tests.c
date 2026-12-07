@@ -30,9 +30,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <dogecoin/random.h>
+
 #include "src/raccoon_g/thrc.h"
 
 #include "test/data/raccoong_sign_vectors.h"
+
+static void fixed_random_init(void) {}
+
+static dogecoin_bool fixed_random_bytes(uint8_t* buf, uint32_t len, uint8_t update_seed)
+{
+    (void)update_seed;
+    if (len != sizeof(kRaccoongSignMasterRandom)) return false;
+    memcpy(buf, kRaccoongSignMasterRandom, len);
+    return true;
+}
 
 void test_raccoong_sign(void)
 {
@@ -68,6 +80,47 @@ void test_raccoong_sign(void)
     u_assert_true(thrc_verify(pk, RACCOONG_PK_BYTES,
                               kRaccoongSignMsg, RACCOONG_SIGN_MSG_LEN,
                               kRaccoongSignExpectedSig, RACCOONG_SIG_BYTES));
+
+    /* Production signing with the reference RNG output must match the KAT. */
+    {
+        uint8_t* production_sig = (uint8_t*)malloc(RACCOONG_SIG_BYTES);
+        u_assert_true(production_sig != NULL);
+        size_t production_len = RACCOONG_SIG_BYTES;
+        const dogecoin_rnd_mapper mapper = {fixed_random_init, fixed_random_bytes};
+        dogecoin_rnd_set_mapper(mapper);
+        dogecoin_bool signed_ok = thrc_sign(sk, RACCOONG_SK_BYTES,
+                                             kRaccoongSignMsg, RACCOONG_SIGN_MSG_LEN,
+                                             production_sig, &production_len);
+        dogecoin_rnd_set_mapper_default();
+        u_assert_true(signed_ok);
+        u_assert_int_eq((int)production_len, (int)RACCOONG_SIGN_EXPECTED_SIG_LEN);
+        u_assert_int_eq(memcmp(production_sig, kRaccoongSignExpectedSig,
+                               RACCOONG_SIG_BYTES), 0);
+        free(production_sig);
+    }
+
+    /* The reference signer emits an out-of-bounds response for this invalid key;
+     * the verifier must still reject it. */
+    {
+        uint8_t* bad_sig = (uint8_t*)malloc(RACCOONG_SIG_BYTES);
+        u_assert_true(bad_sig != NULL);
+        uint8_t saved[7];
+        uint8_t* coefficient = sk + RACCOONG_PK_BYTES;
+        memcpy(saved, coefficient, sizeof(saved));
+        uint64_t extreme = RACCOONG_Q / 2;
+        for (size_t i = 0; i < sizeof(saved); ++i) {
+            coefficient[i] = (uint8_t)(extreme >> (8 * i));
+        }
+        size_t bad_len = RACCOONG_SIG_BYTES;
+        dogecoin_bool signed_ok = thrc_sign_with_random(
+            sk, RACCOONG_SK_BYTES, kRaccoongSignMsg, RACCOONG_SIGN_MSG_LEN,
+            kRaccoongSignMasterRandom, bad_sig, &bad_len);
+        memcpy(coefficient, saved, sizeof(saved));
+        u_assert_true(signed_ok);
+        u_assert_true(!thrc_verify(pk, RACCOONG_PK_BYTES, kRaccoongSignMsg,
+                                   RACCOONG_SIGN_MSG_LEN, bad_sig, bad_len));
+        free(bad_sig);
+    }
 
     /* --- 4. Tampered-signature rejection.  Flip a bit in each region. */
     {

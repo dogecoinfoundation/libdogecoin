@@ -11,7 +11,7 @@ $(package)_sha256_hash=ac28211a7cfb609bae2e2c8d6058d66c8fe96434f740cf6fe2e47b000
 # in order to be byte-exact against the upstream Python reference.
 
 define $(package)_set_vars
-  $(package)_config_opts=--disable-shared --enable-static --with-pic
+  $(package)_config_opts=--enable-shared --disable-static --with-pic
   $(package)_config_opts += --disable-dependency-tracking --enable-option-checking
   $(package)_config_opts += --enable-cxx=no --disable-assembly
 endef
