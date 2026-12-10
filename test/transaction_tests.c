@@ -9,6 +9,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <test/utest.h>
 
@@ -33,6 +37,80 @@
 #endif
 #if !defined(_WIN32)
 #include <pthread.h>
+#endif
+
+#if defined(USE_LIBOQS) || defined(USE_RACCOON_G)
+static cstring* test_pqc_v2_noncanonical_scriptsig(const dogecoin_pqc_carrier_v2_part* part)
+{
+    uint8_t hdr[8] = {2, part->part_index, part->part_total, part->restore_index,
+                      part->pk_len >> 8, part->pk_len,
+                      part->full_len >> 8, part->full_len};
+    cstring* redeem = NULL;
+    if (!dogecoin_pqc_carrier_v2_redeem(part, &redeem)) return NULL;
+    cstring* ss = cstr_new_sz(256);
+    if (!ss) {
+        cstr_free(redeem, true);
+        return NULL;
+    }
+    cstr_append_c(ss, 8);
+    cstr_append_buf(ss, part->tag, 8);
+    cstr_append_c(ss, 8);
+    cstr_append_buf(ss, hdr, 8);
+    for (size_t i = 0; i < 3; ++i) {
+        cstr_append_c(ss, (char)part->chunk_len[i]);
+        if (part->chunk_len[i])
+            cstr_append_buf(ss, part->chunks[i], part->chunk_len[i]);
+    }
+    cstr_append_c(ss, (char)part->signature_len);
+    cstr_append_buf(ss, part->signature, part->signature_len);
+    cstr_append_c(ss, OP_PUSHDATA1);
+    cstr_append_c(ss, (char)redeem->len);
+    cstr_append_buf(ss, redeem->str, redeem->len);
+    cstr_free(redeem, true);
+    return ss;
+}
+
+static void test_pqc_v2_canonical_chunks(void)
+{
+    uint8_t data[] = {0x42, 0x43, 0x44};
+    uint8_t signature[73] = {0x30};
+    signature[72] = SIGHASH_ALL;
+    dogecoin_pqc_carrier_v2_part part = {0}, parsed;
+    memcpy(part.tag, "DIL2FULL", 8);
+    part.part_total = 1;
+    part.pk_len = 1;
+    part.full_len = 2;
+    part.sender_pubkey[0] = 2;
+    part.chunks[0] = data;
+    part.chunk_len[0] = 2;
+    part.signature = signature;
+    part.signature_len = sizeof(signature);
+    cstring* valid = NULL;
+    u_assert_true(dogecoin_pqc_carrier_v2_scriptsig(&part, &valid));
+    u_assert_true(dogecoin_pqc_carrier_v2_parse(valid, &parsed));
+    cstr_free(valid, true);
+
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        part.part_total = scenario == 2 ? 2 : 1;
+        part.chunk_len[0] = scenario == 0 ? 3 : scenario == 1 ? 1 : 2;
+        part.chunks[1] = data + 1;
+        part.chunk_len[1] = scenario == 1 ? 1 : 0;
+        cstring* rejected = NULL;
+        u_assert_true(!dogecoin_pqc_carrier_v2_scriptsig(&part, &rejected));
+        cstring* ss = test_pqc_v2_noncanonical_scriptsig(&part);
+        u_assert_true(ss != NULL);
+        u_assert_true(!dogecoin_pqc_carrier_v2_parse(ss, &parsed));
+        dogecoin_tx* txr = dogecoin_tx_new();
+        dogecoin_tx_in* in = dogecoin_tx_in_new();
+        in->script_sig = ss;
+        u_assert_true(vector_add(txr->vin, in));
+        uint8_t tag[4], commitment[32], *pk = NULL, *sig = NULL;
+        size_t pk_len = 0, sig_len = 0;
+        u_assert_true(!dogecoin_pqc_carrier_v2_extract(
+            txr, tag, &pk, &pk_len, &sig, &sig_len, commitment));
+        dogecoin_tx_free(txr);
+    }
+}
 #endif
 
 #ifdef USE_LIBOQS
@@ -97,6 +175,7 @@ static void test_pqc_v2_reveal(void)
     u_assert_true(dogecoin_tx_add_dilithium2_commit(txc, commit));
     dogecoin_tx_out* restore = vector_idx(txc->vout, 1);
     restore->value -= part_count * 100000000;
+    size_t pos = 0;
     for (size_t i = 0; i < part_count; ++i) {
         memcpy(parts[i].tag, "DIL2FULL", 8);
         parts[i].part_index = i;
@@ -105,7 +184,6 @@ static void test_pqc_v2_reveal(void)
         parts[i].pk_len = pk_len;
         parts[i].full_len = full_len;
         memcpy(parts[i].sender_pubkey, pub.pubkey, 33);
-        size_t pos = i * 1335;
         for (size_t j = 0; j < 3; ++j) {
             size_t n = full_len - pos;
             if (n > 445) n = 445;
@@ -244,6 +322,32 @@ static dogecoin_bool test_pqc_v2_cli_roundtrip(
     size_t sender_wif_len = sizeof(sender_wif);
     dogecoin_privkey_encode_wif(sender_key, &dogecoin_chainparams_main,
                                 sender_wif, &sender_wif_len);
+    char wif_file[] = "/tmp/libdogecoin-wif-XXXXXX";
+    int wif_fd = mkstemp(wif_file);
+    if (wif_fd < 0) {
+        dogecoin_mem_zero(sender_wif, sizeof(sender_wif));
+        return false;
+    }
+    if (fchmod(wif_fd, S_IRUSR | S_IWUSR) != 0) {
+        close(wif_fd);
+        unlink(wif_file);
+        dogecoin_mem_zero(sender_wif, sizeof(sender_wif));
+        return false;
+    }
+    FILE* wif_stream = fdopen(wif_fd, "w");
+    if (!wif_stream) {
+        close(wif_fd);
+        unlink(wif_file);
+        dogecoin_mem_zero(sender_wif, sizeof(sender_wif));
+        return false;
+    }
+    dogecoin_bool wif_written = fprintf(wif_stream, "%s\n", sender_wif) >= 0;
+    if (fclose(wif_stream) != 0) wif_written = false;
+    if (!wif_written) {
+        unlink(wif_file);
+        dogecoin_mem_zero(sender_wif, sizeof(sender_wif));
+        return false;
+    }
 
     char* base_hex = test_tx_to_hex(tx_base);
     char* script_hex = dogecoin_malloc(prev_script->len * 2 + 1);
@@ -269,8 +373,8 @@ static dogecoin_bool test_pqc_v2_cli_roundtrip(
     utils_bin_to_hex(pq_sig, pq_sig_len, sig_hex);
 
     snprintf(command, command_len,
-             "\"%s\" -c raccoong_v2_build_commit_tx -x %s -s %s -k %s -m %s -p %s -i 0 --carrier-value 100000000 2>&1",
-             such_path, base_hex, script_hex, pk_hex, sig_hex, sender_wif);
+             "\"%s\" -c raccoong_v2_build_commit_tx -x %s -s %s -k %s -m %s --wif-file %s -i 0 --carrier-value 100000000 2>&1",
+             such_path, base_hex, script_hex, pk_hex, sig_hex, wif_file);
     cli_output = test_run_such(command);
     if (!cli_output || !(txc_hex = test_cli_tx_hex(cli_output, "TX_C: ")))
         goto cleanup;
@@ -320,8 +424,8 @@ static dogecoin_bool test_pqc_v2_cli_roundtrip(
         goto cleanup;
     }
     snprintf(reveal_command, reveal_command_len,
-             "\"%s\" -c raccoong_v2_build_reveal_tx -x %s -s %s -k %s -m %s -p %s -i 0 --txr-template %s 2>&1",
-             such_path, txc_hex, script_hex, pk_hex, sig_hex, sender_wif,
+             "\"%s\" -c raccoong_v2_build_reveal_tx -x %s -s %s -k %s -m %s --wif-file %s -i 0 --txr-template %s 2>&1",
+             such_path, txc_hex, script_hex, pk_hex, sig_hex, wif_file,
              txr_template_hex);
     if (cli_output) cstr_free(cli_output, true);
     cli_output = test_run_such(reveal_command);
@@ -354,6 +458,7 @@ cleanup:
     if (command) dogecoin_free(command);
     if (txc_hex) dogecoin_free(txc_hex);
     if (txr_hex) dogecoin_free(txr_hex);
+    unlink(wif_file);
     dogecoin_mem_zero(sender_wif, sizeof(sender_wif));
     return ok;
 }
@@ -463,6 +568,9 @@ static void test_pqc_v2_builders(void)
  */
 void test_transaction()
 {
+#if defined(USE_LIBOQS) || defined(USE_RACCOON_G)
+    test_pqc_v2_canonical_chunks();
+#endif
 #ifdef USE_LIBOQS
     test_pqc_v2_reveal();
 #endif
@@ -1340,13 +1448,17 @@ void test_transaction()
         cstr_free(ss, true);
 
         chunks[0][0] = 1;
-        part.chunk_len[0] = 1;
-        part.chunk_len[1] = part.chunk_len[2] = 0;
+        chunks[1][0] = 1;
+        part.pk_len = 1;
+        part.full_len = 446;
+        part.chunk_len[0] = 445;
+        part.chunk_len[1] = 1;
+        part.chunk_len[2] = 0;
         u_assert_true(dogecoin_pqc_carrier_v2_scriptsig(&part, &ss));
-        u_assert_true((uint8_t)ss->str[18] == OP_1);
+        u_assert_true((uint8_t)ss->str[466] == OP_1);
         u_assert_true(dogecoin_pqc_carrier_v2_parse(ss, &parsed));
-        u_assert_true(parsed.chunk_len[0] == 1 && parsed.chunks[0][0] == 1 &&
-                      parsed.chunk_len[1] == 0);
+        u_assert_true(parsed.chunk_len[0] == 445 && parsed.chunk_len[1] == 1 &&
+                      parsed.chunks[1][0] == 1 && parsed.chunk_len[2] == 0);
         cstr_free(ss, true);
         cstr_free(redeem, true);
     }

@@ -118,11 +118,6 @@ def build(args):
         raise ValueError("funding txid must be 32 bytes")
     if args.value <= args.commit_fee + 1000000:
         raise ValueError("funding value is insufficient")
-    wif = getattr(args, "wif", None)
-    if wif is None:
-        wif = Path(args.wif_file).read_text().strip()
-    if not wif or "\n" in wif:
-        raise ValueError("invalid WIF file")
     base = tx([(args.txid, args.vout)], [(1000000, script),
                                          (args.value - args.commit_fee - 1000000, script)])
     digest = field(run(args.such, "tx_sighash32", "-x", base.hex(), "-s", args.script, "-i", 0, "-h", 1), "tx_sighash32")
@@ -149,9 +144,9 @@ def build(args):
     if args.value - args.commit_fee - 1000000 <= parts * args.carrier_value:
         raise ValueError("funding value cannot cover carrier outputs")
     command = args.algorithm + "_v2_build_commit_tx"
-    common = ["-s", args.script, "-k", pk, "-m", signature, "-p", wif, "-i", 1]
+    common = ["-s", args.script, "-k", pk, "-m", signature, "--wif-file", args.wif_file, "-i", 1]
     must_reject(args.such, command, "-x", base.hex(), "-s", args.script,
-                "-k", pk, "-m", bad_signature, "-p", wif, "-i", 1,
+                "-k", pk, "-m", bad_signature, "--wif-file", args.wif_file, "-i", 1,
                 "--carrier-value", args.carrier_value)
     unsigned = bytes.fromhex(field(run(args.such, command, "-x", base.hex(), *common,
                                        "--carrier-value", args.carrier_value), "TX_C"))
@@ -163,7 +158,7 @@ def build(args):
                    for value, spk in out[3:])):
         raise RuntimeError("commitment transaction outputs do not match v2 expectations")
     signed = bytes.fromhex(field(run(args.such, "sign", "-x", unsigned.hex(), "-s", args.script,
-                                      "-i", 0, "-h", 1, "-p", wif), "signed TX"))
+                                      "-i", 0, "-h", 1, "--wif-file", args.wif_file), "signed TX"))
     if outputs(signed) != out:
         raise RuntimeError("signing changed transaction outputs")
     reveal_fee = getattr(args, "reveal_fee", None)

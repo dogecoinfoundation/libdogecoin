@@ -768,6 +768,7 @@ static struct option long_options[] =
         {"privkey", required_argument, NULL, 'p'},
         {"sk_file", required_argument, NULL, 0x100},
         {"sk-file", required_argument, NULL, 0x100},
+        {"wif-file", required_argument, NULL, 0x103},
         {"txr-template", required_argument, NULL, 0x101},
         {"carrier-value", required_argument, NULL, 0x102},
         {"pubkey", required_argument, NULL, 'k'},
@@ -880,7 +881,7 @@ static void print_usage()
     printf("raccoong_add_commit_and_carrier_tx (requires -x <raw_tx_hex> -m <raccoong_commitment_hex> -k <raccoong_pubkey_hex> -s <raccoong_signature_hex> [-h <carrier_value_koinu, default 100000000>]),\n");
 #endif
 #if defined(USE_LIBOQS) || defined(USE_RACCOON_G)
-    printf("pqc v2 builder commands take -x <tx_hex> -s <authenticated_input0_prevout_script_hex> -k <pq_public_key_hex> -m <pq_signature_hex> -p <sender_wif> -i <restore_output_index>; commit builders also accept --carrier-value <koinu>, reveal builders require --txr-template <unsigned_tx_r_hex>.\n");
+    printf("pqc v2 builder commands take -x <tx_hex> -s <authenticated_input0_prevout_script_hex> -k <pq_public_key_hex> -m <pq_signature_hex> --wif-file <path> -i <restore_output_index>; commit builders also accept --carrier-value <koinu>, reveal builders require --txr-template <unsigned_tx_r_hex>.\n");
     printf("falcon_v2_build_commit_tx, falcon_v2_build_reveal_tx, mldsa44_v2_build_commit_tx, mldsa44_v2_build_reveal_tx,\n");
 #ifdef USE_RACCOON_G
     printf("raccoong_v2_build_commit_tx, raccoong_v2_build_reveal_tx,\n");
@@ -1271,6 +1272,13 @@ static dogecoin_bool such_pqc_v2_command_tag(const char* cmd, uint8_t tag4[4],
 }
 #endif
 
+static char wif_file_key[PRIVKEYWIFLEN];
+
+static void clear_wif_file_key(void)
+{
+    dogecoin_mem_zero(wif_file_key, sizeof(wif_file_key));
+}
+
 int main(int argc, char* argv[])
     {
     setlocale(LC_CTYPE, "");
@@ -1282,6 +1290,7 @@ int main(int argc, char* argv[])
        secret bytes through /proc/<pid>/cmdline on multi-user hosts and in CI
        runners. Mutually exclusive with passing the secret directly via -p. */
     char* sk_file = 0;
+    const char* wif_file = NULL;
 #if !defined(USE_LIBOQS) && !defined(USE_RACCOON_G)
     /* sk_file is consumed by PQC sign/derive command branches only; mark it
        read here so default builds without a PQC backend do not warn about
@@ -1339,6 +1348,9 @@ int main(int argc, char* argv[])
                     carrier_value_koinu = (uint64_t)parsed;
                     break;
                 }
+                case 0x103:
+                    wif_file = optarg;
+                    break;
                 case 'c':
                     cmd = optarg;
                     break;
@@ -1449,6 +1461,32 @@ int main(int argc, char* argv[])
         print_usage();
         exit(EXIT_FAILURE);
         }
+
+    if (wif_file) {
+        if (pkey || sk_file)
+            return showError("--wif-file cannot be combined with -p or --sk-file\n");
+        FILE* file = fopen(wif_file, "rb");
+        if (!file) return showError("Cannot open WIF file\n");
+        size_t len = 0;
+        int c;
+        while ((c = fgetc(file)) != EOF && !isspace((unsigned char)c)) {
+            if (len + 1 >= sizeof(wif_file_key) || c == '\0') break;
+            wif_file_key[len++] = (char)c;
+        }
+        dogecoin_bool valid = c == EOF || isspace((unsigned char)c);
+        while (valid && c != EOF) {
+            if (!isspace((unsigned char)c)) valid = false;
+            else c = fgetc(file);
+        }
+        if (ferror(file)) valid = false;
+        if (fclose(file) != 0) valid = false;
+        if (!valid || len < 50 || atexit(clear_wif_file_key) != 0) {
+            clear_wif_file_key();
+            return showError("Invalid WIF file\n");
+        }
+        wif_file_key[len] = '\0';
+        pkey = wif_file_key;
+    }
 
     /* start ECC context */
     dogecoin_ecc_start();

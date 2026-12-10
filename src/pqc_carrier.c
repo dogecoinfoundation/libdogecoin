@@ -196,6 +196,21 @@ static dogecoin_bool v2_part_valid(const dogecoin_pqc_carrier_v2_part* p)
     return true;
 }
 
+static dogecoin_bool v2_part_canonical(const dogecoin_pqc_carrier_v2_part* p)
+{
+    const size_t chunk_max = DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX;
+    const size_t capacity = DOGECOIN_PQC_CARRIER_MAX_CHUNKS * chunk_max;
+    if (!v2_part_valid(p) || p->part_total != (p->full_len + capacity - 1) / capacity)
+        return false;
+    size_t remaining = p->full_len - (size_t)p->part_index * capacity;
+    for (size_t i = 0; i < DOGECOIN_PQC_CARRIER_MAX_CHUNKS; ++i) {
+        size_t expected = remaining < chunk_max ? remaining : chunk_max;
+        if (p->chunk_len[i] != expected) return false;
+        remaining -= expected;
+    }
+    return true;
+}
+
 static void v2_header(const dogecoin_pqc_carrier_v2_part* p, uint8_t hdr[8])
 {
     hdr[0] = 2;
@@ -260,7 +275,7 @@ static dogecoin_bool v2_push(cstring* s, const uint8_t* p, size_t n)
 dogecoin_bool dogecoin_pqc_carrier_v2_scriptsig(
     const dogecoin_pqc_carrier_v2_part* p, cstring** out_scriptsig)
 {
-    if (!out_scriptsig || !v2_part_valid(p) || !p->signature ||
+    if (!out_scriptsig || !v2_part_canonical(p) || !p->signature ||
         p->signature_len < DOGECOIN_PQC_MIN_DER_SIG_PUSH_LEN ||
         p->signature_len > DOGECOIN_PQC_MAX_DER_SIG_PUSH_LEN ||
         p->signature[p->signature_len - 1] != SIGHASH_ALL)
@@ -340,7 +355,8 @@ dogecoin_bool dogecoin_pqc_carrier_v2_parse(
         return false;
     memcpy(part.sender_pubkey, p + 1, 33);
     cstring* expected = NULL;
-    if (!dogecoin_pqc_carrier_v2_redeem(&part, &expected)) return false;
+    if (!v2_part_canonical(&part) ||
+        !dogecoin_pqc_carrier_v2_redeem(&part, &expected)) return false;
     dogecoin_bool ok = memcmp(p, expected->str, n) == 0;
     cstr_free(expected, true);
     if (!ok) return false;
@@ -410,7 +426,6 @@ dogecoin_bool dogecoin_pqc_carrier_v2_extract(
     for (size_t i = 0; i < total; ++i) {
         for (size_t j = 0; j < 3; ++j) {
             size_t n = parts[i].chunk_len[j];
-            if (n > full_len - written) n = full_len - written;
             if (n) memcpy(full + written, parts[i].chunks[j], n);
             written += n;
         }
@@ -602,7 +617,9 @@ dogecoin_bool dogecoin_pqc_carrier_v2_build_reveal_tx(
         pk_len > UINT16_MAX - sig_len) return false;
     size_t full_len = pk_len + sig_len;
     size_t count = txr_template->vin->len;
-    if ((full_len + 1334) / 1335 != count) return false;
+    const size_t part_capacity = DOGECOIN_PQC_CARRIER_MAX_CHUNKS *
+                                 DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX;
+    if ((full_len + part_capacity - 1) / part_capacity != count) return false;
     uint8_t* full = dogecoin_malloc(full_len);
     if (!full) return false;
     memcpy(full, pk, pk_len); memcpy(full + pk_len, sig, sig_len);
@@ -631,10 +648,11 @@ dogecoin_bool dogecoin_pqc_carrier_v2_build_reveal_tx(
         part.restore_index = restore_index;
         part.pk_len = pk_len; part.full_len = full_len;
         memcpy(part.sender_pubkey, sender_pub.pubkey, 33);
-        size_t pos = part_index * 1335;
+        size_t pos = part_index * part_capacity;
         for (size_t j = 0; j < 3; ++j) {
             size_t n = full_len - pos;
-            if (n > 445) n = 445;
+            if (n > DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX)
+                n = DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX;
             part.chunks[j] = full + pos; part.chunk_len[j] = n; pos += n;
         }
         cstring *redeem = NULL, *spk = NULL;
@@ -1006,14 +1024,13 @@ dogecoin_bool dogecoin_pqc_carrier_v2_verify(
             parts[i].restore_index != first->restore_index) return false;
         for (size_t j = 0; j < 3; ++j) length += parts[i].chunk_len[j];
     }
-    if (length < first->full_len) return false;
+    if (length != first->full_len) return false;
     uint8_t* payload = dogecoin_malloc(first->full_len);
     if (!payload) return false;
     size_t written = 0;
     for (size_t i = 0; i < total; ++i) {
         for (size_t j = 0; j < 3; ++j) {
             size_t n = parts[i].chunk_len[j];
-            if (n > first->full_len - written) n = first->full_len - written;
             if (n) memcpy(payload + written, parts[i].chunks[j], n);
             written += n;
         }

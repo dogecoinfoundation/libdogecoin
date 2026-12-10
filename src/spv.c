@@ -490,6 +490,50 @@ cleanup:
     if (sig) dogecoin_free(sig);
 }
 
+#if defined(USE_TESTS)
+dogecoin_bool dogecoin_spv_test_pqc_v2_pair(
+    dogecoin_spv_client* client, dogecoin_wallet* wallet,
+    const dogecoin_tx* txc, const dogecoin_tx* txr,
+    uint32_t txc_height, uint32_t txc_position,
+    uint32_t txr_height, uint32_t txr_position)
+{
+    if (!client || !wallet || !txc || !txr) return false;
+    uint8_t commitment[32];
+    dogecoin_pqc_algo_t algo;
+    dogecoin_bool found = false;
+#ifdef USE_LIBOQS
+    if (dogecoin_tx_extract_falcon512_commit(txc, commitment)) {
+        algo = DOGECOIN_PQC_ALGO_FALCON;
+        found = true;
+    } else if (dogecoin_tx_extract_dilithium2_commit(txc, commitment)) {
+        algo = DOGECOIN_PQC_ALGO_DILITHIUM;
+        found = true;
+    }
+#endif
+#ifdef USE_RACCOON_G
+    if (!found && dogecoin_tx_extract_raccoong44_commit(txc, commitment)) {
+        algo = DOGECOIN_PQC_ALGO_RACCOONG;
+        found = true;
+    }
+#endif
+    if (!found) return false;
+
+    cstring* raw = cstr_new_sz(1024);
+    if (!raw) return false;
+    dogecoin_tx_serialize(raw, txc);
+    client->sync_transaction = dogecoin_wallet_check_transaction;
+    client->sync_transaction_ctx = wallet;
+    int buffered = spv_pqc_buffer_pending(client, commitment, algo,
+                                           txc_position, txc_height,
+                                           (const uint8_t*)raw->str, raw->len,
+                                           "pqc-test");
+    cstr_free(raw, true);
+    if (!buffered) return false;
+    spv_pqc_v2_process_reveal(client, txr, txr_height, txr_position);
+    return spv_pqc_find_pending(client, commitment) == NULL;
+}
+#endif
+
 /* Note: a removal helper used to live here but every call site needs
    special-case logic (the TX_R match path moves out `txc_raw` before
    freeing, the free-all path runs inside a HASH_ITER), so HASH_DEL is

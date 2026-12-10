@@ -857,12 +857,11 @@ and commitment to pass wallet-backed SPV verification. ML-DSA-44 also checks
 that the legacy empty context rejects the Phase 1 signature. The fresh output
 directory retains signed transactions and relay/SPV logs for recovery if a
 broadcast or confirmation fails. Fees are real and policy-dependent; inspect
-the fee options and funding before running. The CLI currently passes the WIF
-to `such` as a process argument, visible to other users on a shared host.
+the fee options and funding before running. The runner passes the WIF to
+`such` through a private file rather than a process argument.
 The directory also contains `such.log`, per-transaction relay logs, full
 `spvnode.log` output, and a combined `mainnet_run.log`. Private keys are
-redacted from the `such` transcript. A later no-broadcast synthetic tool
-preflight and SPV rescan are in `doc/phase1-mainnet-2026-12-09-tool-replay.log`.
+redacted from the `such` transcript.
 To resume published stages without creating replacements, pass the original
 preparatory transaction's hex file with `--prepared-tx` and its output as the
 funding UTXO, plus `--resume-dir` pointing to the prior artifact directory.

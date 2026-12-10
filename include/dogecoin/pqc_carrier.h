@@ -65,7 +65,8 @@ typedef struct {
 LIBDOGECOIN_API dogecoin_bool dogecoin_pqc_carrier_v2_redeem(
     const dogecoin_pqc_carrier_v2_part* part, cstring** out_redeem);
 
-/* Assemble or parse a signed push-only scriptSig. The signature must end in
+/* Assemble or parse a signed push-only scriptSig with canonical, unpadded
+ * 445-byte chunk splits and the minimum part count. The signature must end in
  * SIGHASH_ALL; these functions do not verify its ECDSA validity. */
 LIBDOGECOIN_API dogecoin_bool dogecoin_pqc_carrier_v2_scriptsig(
     const dogecoin_pqc_carrier_v2_part* part, cstring** out_scriptsig);

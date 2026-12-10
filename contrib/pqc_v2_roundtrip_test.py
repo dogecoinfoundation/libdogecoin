@@ -37,8 +37,6 @@ class RoundtripTest(unittest.TestCase):
                     self.assertEqual(len(outputs(bytes.fromhex(result["txc"]))), count + 3)
                     self.assertEqual(outputs(bytes.fromhex(result["txr"]))[0][0], result["txr_value"])
             args.algorithm = "falcon"
-            args.wif = wif.read_text().strip()
-            args.wif_file = None
             args.reveal_fee = 30000000
             self.assertEqual(build(args)["reveal_fee"], 30000000)
 
@@ -63,6 +61,20 @@ class RoundtripTest(unittest.TestCase):
     def test_scanner_timeout_is_retryable(self):
         with mock.patch("pqc_v2_mainnet.urllib.request.urlopen", side_effect=TimeoutError()):
             self.assertEqual(rest(1, "/getChaintip"), "")
+
+    def test_wif_file_validation(self):
+        such = os.environ["DOGECOIN_SUCH_PATH"]
+        key = "QNvtKnf9Qi7jCRiPNsHhvibNo6P5rSHR1zsg3MvaZVomB2J3VnAG"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "wif"
+            for value, valid in ((key + "\n", True), (key + "\nextra", False),
+                                 (key + "\0", False), (key + "x", False), ("", False)):
+                with self.subTest(valid=valid, length=len(value)):
+                    path.write_bytes(value.encode())
+                    result = subprocess.run([such, "-c", "generate_public_key", "--wif-file", str(path)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, valid)
+                    self.assertNotIn(key, result.stdout + result.stderr)
 
     def test_tool_transcript_redacts_private_keys(self):
         result = subprocess.CompletedProcess(
@@ -98,12 +110,39 @@ class RoundtripTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, variables, clear=True), \
                      mock.patch.object(sys, "argv", argv), \
                      mock.patch("pqc_v2_mainnet.run", return_value=public), \
+                     mock.patch("hashlib.new", side_effect=ValueError("unsupported hash type ripemd160")), \
                      mock.patch("pqc_v2_mainnet.urllib.request.urlopen",
                                 side_effect=urllib.error.URLError("offline")):
                     with self.assertRaisesRegex(urllib.error.URLError, "offline"):
                         main()
             finally:
                 set_transcript(None)
+
+    def test_sender_funding_mismatches_are_rejected(self):
+        variables = {
+            "FUNDED_WIF": "test-key", "FUNDED_ADDR": "DCm7oSg95sxwn3sWxYUDHgKKbB2mDmuR3B",
+            "START_TXID": "11" * 32, "START_VOUT": "0", "START_VALUE_KOINU": "1499056000",
+            "START_SCRIPT_PUBKEY": "76a9145398e88e10eef2f3a03c4deb24695b6679f8ac2688ac",
+            "AUTO_BROADCAST": "1",
+        }
+        public = ("public key hex: 039803a4972e7e158b90d8b5b1aab58cc633074c14af3586ccb49f9133cdc585aa\n"
+                  "p2pkh address: DCm7oSg95sxwn3sWxYUDHgKKbB2mDmuR3B\n")
+        for name, value in (("START_SCRIPT_PUBKEY", "76a914" + "00" * 20 + "88ac"),
+                            ("START_SCRIPT_PUBKEY", "76a914" + "00" * 20 + "88ad"),
+                            ("FUNDED_ADDR", "DCm7oSg95sxwn3sWxYUDHgKKbB2mDmuR3C")):
+            with self.subTest(name=name, value=value), tempfile.TemporaryDirectory() as directory:
+                env = dict(variables, **{name: value})
+                argv = ["mainnet", "--output-dir", str(Path(directory) / "run")]
+                try:
+                    with mock.patch.dict(os.environ, env, clear=True), \
+                         mock.patch.object(sys, "argv", argv), \
+                         mock.patch("pqc_v2_mainnet.run", return_value=public), \
+                         mock.patch("pqc_v2_mainnet.urllib.request.urlopen") as network:
+                        with self.assertRaisesRegex(ValueError, "sender WIF, address and P2PKH script do not match"):
+                            main()
+                        network.assert_not_called()
+                finally:
+                    set_transcript(None)
 
 
 if __name__ == "__main__":

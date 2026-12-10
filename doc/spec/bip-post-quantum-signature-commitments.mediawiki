@@ -226,13 +226,21 @@ redeemScript_carrier:
 
 The sender's TX_R signatures MUST use SIGHASH_ALL without ANYONECANPAY to authorize all inputs and outputs.
 
+The payload MUST be split canonically, without padding. <code>part_total</code>
+MUST equal ceil(<code>full_len</code> / 1335). In part-index order, each chunk
+MUST contain the next 445 bytes of the payload, or all remaining bytes if fewer
+than 445 remain. Any remaining chunk slots MUST be empty. Thus every part
+except the last contains exactly 1335 bytes, and the total carried data is
+exactly <code>full_len</code> bytes. Verifiers MUST reject padding, other chunk
+splits, and extra or missing parts.
+
 The 211-byte redeemScript commits to every data push, including empty chunks, preventing a third party from changing reveal data while reusing the sender's signature. All parts MUST agree on TAG8, part_total, restore_index, pk_len and full_len, and each part index MUST occur exactly once. Each carrier input MUST spend a distinct TX_C output whose P2SH hash matches that input's redeemScript. The redeemScript is per part; implementations MUST NOT identify carrier outputs by a fixed P2SH script.
 
 ====Phase 1: Verification using on-chain data only====
 
 Given TX_R:
 
-# Parse each carrier input and validate its TX_C outpoint and redeemScript. Reassemble parts in order, require at least full_len bytes, and truncate padding to full_len.
+# Parse each carrier input and validate its TX_C outpoint, redeemScript, canonical chunk split and part count. Reassemble exactly full_len bytes in part order.
 # Split FULL into pk and sig using pk_len.
 # Recompute commitment32 = SHA256(pk || sig) and match it against TX_C canonical tagged OP_RETURN.
 # Reconstruct TX_BASE by removing the commitment output and all carrier outputs, then add their total value to the output at the recorded restore_index. Reject invalid indices and value overflow.
@@ -278,13 +286,18 @@ SPV commitment detection operates in two modes depending on how PQ material is p
 
 TX_R MUST appear after TX_C, either later in the same block or at most 144 blocks after the TX_C block. This window permits delayed confirmation while bounding the block history a scanner must retain. Implementations with smaller local caches may miss eligible reveals and MUST NOT report those misses as invalid proofs.
 
+Libdogecoin's scanner retains at most 16 pending commitments and evicts the
+oldest when the table is full. A burst of commitments can therefore cause a
+valid reveal to be missed even within the 144-block window; a missing match
+does not establish that the reveal is invalid.
+
 ====SPV Carrier Commitment Validation Algorithm====
 
 Given a TX_R with carrier-tagged scriptSig(s):
 
 # Parse each carrier input's tag, header, and payload chunks.
 # Identify the PQC algorithm from the 8-byte tag: <code>FLC1FULL</code> (Falcon-512), <code>DIL2FULL</code> (ML-DSA-44), or <code>RCG4FULL</code> (Raccoon-G-44).
-# '''Multi-part reassembly:''' collect matching carrier-tagged inputs by <code>part_index</code> (0 to part_total-1), validate their TX_C outpoints, concatenate in order, and truncate to <code>full_len</code> bytes.
+# '''Multi-part reassembly:''' collect matching carrier-tagged inputs by <code>part_index</code> (0 to part_total-1), validate their TX_C outpoints and canonical chunk split, and concatenate exactly <code>full_len</code> bytes in order.
 # Split the reassembled payload FULL into public key (<code>pk_len</code> bytes) and signature (remaining bytes): <code>pk = FULL[0..pk_len)</code>, <code>sig = FULL[pk_len..full_len)</code>.
 # Recompute <code>commitment32 = SHA256(pk || sig)</code> using the algorithm-specific commit function.
 # Match the recomputed commitment to TX_C within the 144-block window and verify the PQ signature over the reconstructed TX_BASE sighash.

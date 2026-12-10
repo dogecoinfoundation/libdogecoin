@@ -460,15 +460,24 @@ static dogecoin_bool keygen_t_unrounded_inner(const uint8_t key[32],
                                               polyr s_out[RACCOONG_ELL])
 {
     dogecoin_bool ok = false;
+    struct {
+        polyr s_poly[RACCOONG_ELL], e1_poly[RACCOONG_K];
+        polyr s_ntt[RACCOONG_ELL], t_ntt[RACCOONG_K];
+    } *workspace = dogecoin_malloc(sizeof(*workspace));
+    if (!workspace) return false;
+    polyr *s_poly = workspace->s_poly, *e1_poly = workspace->e1_poly;
+    polyr *s_ntt = workspace->s_ntt, *t_ntt = workspace->t_ntt;
 
     // --- 1b. A = ExpandA(A_seed)  (already in NTT domain). ---
     polyr (*A)[RACCOONG_ELL] = dogecoin_malloc(sizeof(*A) * RACCOONG_K);
-    if (!A) return false;
+    if (!A) {
+        dogecoin_mem_zero(workspace, sizeof(*workspace));
+        dogecoin_free(workspace);
+        return false;
+    }
     if (!raccoong_expand_a(A, A_seed_in)) goto cleanup;
 
     // --- 2. s ~ D_t^ell, e1 ~ D_t^k via sample_rounded(2^14, hdr8 + key).
-    polyr s_poly[RACCOONG_ELL];
-    polyr e1_poly[RACCOONG_K];
     int64_t sample_buf[RACCOONG_N];
 
     uint8_t seed_buf[8 + 32];
@@ -501,13 +510,11 @@ static dogecoin_bool keygen_t_unrounded_inner(const uint8_t key[32],
     }
 
     // --- 3. t := A * s + e1   (no rshift). ---
-    polyr s_ntt[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) {
         polyr_copy(&s_ntt[i], &s_poly[i]);
     }
     if (!raccoong_vec_ntt(s_ntt, RACCOONG_ELL)) goto cleanup_with_sntt;
 
-    polyr t_ntt[RACCOONG_K];
     if (!raccoong_mul_mat_vec_ntt(t_ntt,
                                   (const polyr (*)[RACCOONG_ELL])A,
                                   s_ntt)) goto cleanup_with_sntt;
@@ -517,8 +524,8 @@ static dogecoin_bool keygen_t_unrounded_inner(const uint8_t key[32],
     ok = raccoong_vec_add(t_out, t_ntt, e1_poly, RACCOONG_K);
 
 cleanup_with_sntt:
-    dogecoin_mem_zero(s_ntt, sizeof(s_ntt));
-    dogecoin_mem_zero(t_ntt, sizeof(t_ntt));
+    dogecoin_mem_zero(s_ntt, sizeof(workspace->s_ntt));
+    dogecoin_mem_zero(t_ntt, sizeof(workspace->t_ntt));
 cleanup_locals:
     dogecoin_mem_zero(sample_buf, sizeof(sample_buf));
     dogecoin_mem_zero(seed_buf, sizeof(seed_buf));
@@ -526,8 +533,8 @@ cleanup:
     // Wipe secret-derived scratch. s_poly, e1_poly, s_ntt and t_ntt (the pre-addition
     // intermediate A·s, which together with the public t reveals e1) are all
     // secret-derived and must be cleared.
-    dogecoin_mem_zero(s_poly, sizeof(s_poly));
-    dogecoin_mem_zero(e1_poly, sizeof(e1_poly));
+    dogecoin_mem_zero(workspace, sizeof(*workspace));
+    dogecoin_free(workspace);
     dogecoin_free(A);
     return ok;
 }
@@ -693,12 +700,19 @@ dogecoin_bool thrc_keygen_from_seed(const uint8_t seed[32],
     dogecoin_mem_zero(&drbg, sizeof(drbg));
 
     uint8_t A_seed[RACCOONG_A_SEED_BYTES];
-    polyr t_vec[RACCOONG_K];
-    polyr s_vec[RACCOONG_ELL];
+    struct {
+        polyr t_vec[RACCOONG_K], s_vec[RACCOONG_ELL];
+    } *workspace = dogecoin_malloc(sizeof(*workspace));
+    if (!workspace) {
+        dogecoin_mem_zero(key, sizeof(key));
+        return false;
+    }
+    polyr *t_vec = workspace->t_vec, *s_vec = workspace->s_vec;
 
     if (!raccoong_keygen_t_unrounded(key, A_seed, t_vec, s_vec)) {
         dogecoin_mem_zero(key, sizeof(key));
-        dogecoin_mem_zero(s_vec, sizeof(s_vec));
+        dogecoin_mem_zero(workspace, sizeof(*workspace));
+        dogecoin_free(workspace);
         return false;
     }
     dogecoin_mem_zero(key, sizeof(key));
@@ -707,7 +721,8 @@ dogecoin_bool thrc_keygen_from_seed(const uint8_t seed[32],
     raccoong_serialize_sk(sk_out, A_seed, t_vec, s_vec);
 
     // Wipe the secret share; the caller now owns sk_out.
-    dogecoin_mem_zero(s_vec, sizeof(s_vec));
+    dogecoin_mem_zero(workspace, sizeof(*workspace));
+    dogecoin_free(workspace);
     return true;
 }
 
@@ -1026,15 +1041,33 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
                                         const uint8_t master_random[32])
 {
     dogecoin_bool ok = false;
+    struct {
+        polyr r_vec[RACCOONG_ELL], e2_vec[RACCOONG_K], r_ntt[RACCOONG_ELL];
+        polyr w_vec[RACCOONG_K], s_ntt[RACCOONG_ELL], z_ntt[RACCOONG_ELL];
+        polyr z_vec[RACCOONG_ELL], y_vec[RACCOONG_K], t_shift[RACCOONG_K];
+        uint16_t w_qw[RACCOONG_K][RACCOONG_N], y_qw[RACCOONG_K][RACCOONG_N];
+        uint64_t hash_flat[RACCOONG_K * RACCOONG_N];
+    } *workspace = dogecoin_malloc(sizeof(*workspace));
+    if (!workspace) return false;
+    polyr *r_vec = workspace->r_vec, *e2_vec = workspace->e2_vec;
+    polyr *r_ntt = workspace->r_ntt, *w_vec = workspace->w_vec;
+    polyr *s_ntt = workspace->s_ntt, *z_ntt = workspace->z_ntt;
+    polyr *z_vec = workspace->z_vec, *y_vec = workspace->y_vec;
+    polyr *t_shift = workspace->t_shift;
+    uint16_t (*w_qw)[RACCOONG_N] = workspace->w_qw;
+    uint16_t (*y_qw)[RACCOONG_N] = workspace->y_qw;
+    uint64_t *hash_flat = workspace->hash_flat;
 
     // --- 0. ExpandA.
     polyr (*A_ntt)[RACCOONG_ELL] = dogecoin_malloc(sizeof(*A_ntt) * RACCOONG_K);
-    if (!A_ntt) return false;
+    if (!A_ntt) {
+        dogecoin_mem_zero(workspace, sizeof(*workspace));
+        dogecoin_free(workspace);
+        return false;
+    }
     if (!raccoong_expand_a(A_ntt, A_seed)) goto cleanup;
 
     // --- 1. r ~ D_w^ell,  e2 ~ D_w^k  (sigma_w^2 = 2^80).
-    polyr r_vec[RACCOONG_ELL];
-    polyr e2_vec[RACCOONG_K];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) {
         if (!sample_w_gaussian(&r_vec[i], 'r', (uint8_t)i, 0, master_random)) {
             goto cleanup;
@@ -1047,22 +1080,18 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
     }
 
     // --- 2. w = [A * r + e2]_nu_w   (mod q_w).
-    polyr r_ntt[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) polyr_copy(&r_ntt[i], &r_vec[i]);
     if (!raccoong_vec_ntt(r_ntt, RACCOONG_ELL)) goto cleanup;
 
-    polyr w_vec[RACCOONG_K];
     if (!raccoong_mul_mat_vec_ntt(w_vec,
                                   (const polyr (*)[RACCOONG_ELL])A_ntt,
                                   r_ntt)) goto cleanup;
     if (!raccoong_vec_intt(w_vec, RACCOONG_K)) goto cleanup;
     if (!raccoong_vec_add(w_vec, w_vec, e2_vec, RACCOONG_K)) goto cleanup;
 
-    uint16_t w_qw[RACCOONG_K][RACCOONG_N];
     for (unsigned i = 0; i < RACCOONG_K; ++i) rshift_to_qw(w_qw[i], &w_vec[i]);
 
     // --- 3. c_hash = H(mu, w_qw);  c = chal_poly(c_hash);  c_ntt = NTT(c).
-    uint64_t hash_flat[RACCOONG_K * RACCOONG_N];
     qw_vec_to_u64(hash_flat, (const uint16_t (*)[RACCOONG_N])w_qw);
     if (!raccoong_hash_vec(c_hash_out, 'H', mu, RACCOONG_C_HASH_BYTES,
                            hash_flat, (size_t)RACCOONG_K * RACCOONG_N)) {
@@ -1082,7 +1111,6 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
     }
 
     // --- 4. z_ntt = c_ntt * NTT(s) + r_ntt;  z = INTT(z_ntt).
-    polyr s_ntt[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) polyr_copy(&s_ntt[i], &s[i]);
     if (!raccoong_vec_ntt(s_ntt, RACCOONG_ELL)) {
         dogecoin_mem_zero(c, sizeof(c));
@@ -1090,7 +1118,6 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
         goto cleanup;
     }
 
-    polyr z_ntt[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) {
         if (!polyr_mul_pointwise(&z_ntt[i], &c_ntt, &s_ntt[i])) {
             dogecoin_mem_zero(c, sizeof(c));
@@ -1103,7 +1130,6 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
             goto cleanup;
         }
     }
-    polyr z_vec[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) polyr_copy(&z_vec[i], &z_ntt[i]);
     if (!raccoong_vec_intt(z_vec, RACCOONG_ELL)) {
         dogecoin_mem_zero(c, sizeof(c));
@@ -1112,7 +1138,6 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
     }
 
     // --- 5. y = [A * z_ntt - 2^nu_t · c_ntt · NTT(t)]_nu_w.
-    polyr y_vec[RACCOONG_K];
     if (!raccoong_mul_mat_vec_ntt(y_vec,
                                   (const polyr (*)[RACCOONG_ELL])A_ntt,
                                   z_ntt)) {
@@ -1120,7 +1145,6 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
         dogecoin_mem_zero(&c_ntt, sizeof(c_ntt));
         goto cleanup;
     }
-    polyr t_shift[RACCOONG_K];
     // HD-wallet variant: round t to nu_t first, then shift back.
     for (unsigned i = 0; i < RACCOONG_K; ++i) {
         round_and_lshift_nu_t(&t_shift[i], &t[i]);
@@ -1151,7 +1175,6 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
         dogecoin_mem_zero(&tmp, sizeof(tmp));
         goto cleanup;
     }
-    uint16_t y_qw[RACCOONG_K][RACCOONG_N];
     for (unsigned i = 0; i < RACCOONG_K; ++i) rshift_to_qw(y_qw[i], &y_vec[i]);
 
     // --- 6. h = w_qw - y_qw  (mod q_w);  then center to [-q_w/2, q_w/2).
@@ -1179,17 +1202,8 @@ static dogecoin_bool thrc_sign_internal(uint8_t c_hash_out[RACCOONG_C_HASH_BYTES
 
 cleanup:
     // Wipe scratch that may contain secret-derived intermediates.
-    dogecoin_mem_zero(r_vec, sizeof(r_vec));
-    dogecoin_mem_zero(e2_vec, sizeof(e2_vec));
-    dogecoin_mem_zero(r_ntt, sizeof(r_ntt));
-    dogecoin_mem_zero(w_vec, sizeof(w_vec));
-    dogecoin_mem_zero(s_ntt, sizeof(s_ntt));
-    dogecoin_mem_zero(z_ntt, sizeof(z_ntt));
-    dogecoin_mem_zero(z_vec, sizeof(z_vec));
-    dogecoin_mem_zero(w_qw, sizeof(w_qw));
-    dogecoin_mem_zero(hash_flat, sizeof(hash_flat));
-    dogecoin_mem_zero(y_vec, sizeof(y_vec));
-    dogecoin_mem_zero(y_qw, sizeof(y_qw));
+    dogecoin_mem_zero(workspace, sizeof(*workspace));
+    dogecoin_free(workspace);
     dogecoin_free(A_ntt);
     return ok;
 }
@@ -1216,49 +1230,56 @@ static dogecoin_bool thrc_verify_internal(const uint8_t A_seed[RACCOONG_A_SEED_B
                                           const int16_t h_signed[RACCOONG_K][RACCOONG_N],
                                           const uint8_t mu[RACCOONG_C_HASH_BYTES])
 {
+    struct {
+        polyr z_ntt[RACCOONG_ELL], w_vec[RACCOONG_K], t_shift[RACCOONG_K];
+        uint16_t w_qw[RACCOONG_K][RACCOONG_N], h_unsigned[RACCOONG_K][RACCOONG_N];
+        uint64_t hash_flat[RACCOONG_K * RACCOONG_N];
+    } *workspace = dogecoin_malloc(sizeof(*workspace));
+    if (!workspace) return false;
+    polyr *z_ntt = workspace->z_ntt, *w_vec = workspace->w_vec;
+    polyr *t_shift = workspace->t_shift;
+    uint16_t (*w_qw)[RACCOONG_N] = workspace->w_qw;
+    uint16_t (*h_unsigned)[RACCOONG_N] = workspace->h_unsigned;
+    uint64_t *hash_flat = workspace->hash_flat;
+    dogecoin_bool ok = false;
     // --- 1. c = chal_poly(c_hash);  c_ntt = NTT(c).
     int8_t c[RACCOONG_N];
-    if (!raccoong_chal_poly(c, c_hash)) return false;
+    if (!raccoong_chal_poly(c, c_hash)) goto cleanup;
     polyr c_ntt;
     chal_to_polyr(&c_ntt, c);
-    if (!ntt_forward(&c_ntt)) return false;
+    if (!ntt_forward(&c_ntt)) goto cleanup;
 
     // --- 2. w = [A z_ntt - 2^nu_t c_ntt NTT(t)]_nu_w + h  (mod q_w).
     polyr (*A_ntt)[RACCOONG_ELL] = dogecoin_malloc(sizeof(*A_ntt) * RACCOONG_K);
-    if (!A_ntt) return false;
+    if (!A_ntt) goto cleanup;
     if (!raccoong_expand_a(A_ntt, A_seed)) {
         dogecoin_free(A_ntt);
-        return false;
+        goto cleanup;
     }
 
-    polyr z_ntt[RACCOONG_ELL];
     for (unsigned i = 0; i < RACCOONG_ELL; ++i) polyr_copy(&z_ntt[i], &z[i]);
     if (!raccoong_vec_ntt(z_ntt, RACCOONG_ELL)) {
         dogecoin_free(A_ntt);
-        return false;
+        goto cleanup;
     }
 
-    polyr w_vec[RACCOONG_K];
     dogecoin_bool matrix_ok = raccoong_mul_mat_vec_ntt(
         w_vec, (const polyr (*)[RACCOONG_ELL])A_ntt, z_ntt);
     dogecoin_free(A_ntt);
-    if (!matrix_ok) return false;
-    polyr t_shift[RACCOONG_K];
+    if (!matrix_ok) goto cleanup;
     // HD-wallet variant: round t to nu_t first, then shift back.
     for (unsigned i = 0; i < RACCOONG_K; ++i) {
         round_and_lshift_nu_t(&t_shift[i], &t[i]);
     }
-    if (!raccoong_vec_ntt(t_shift, RACCOONG_K)) return false;
+    if (!raccoong_vec_ntt(t_shift, RACCOONG_K)) goto cleanup;
     polyr tmp;
     for (unsigned i = 0; i < RACCOONG_K; ++i) {
-        if (!polyr_mul_pointwise(&tmp, &c_ntt, &t_shift[i])) return false;
-        if (!polyr_sub(&w_vec[i], &w_vec[i], &tmp)) return false;
+        if (!polyr_mul_pointwise(&tmp, &c_ntt, &t_shift[i])) goto cleanup;
+        if (!polyr_sub(&w_vec[i], &w_vec[i], &tmp)) goto cleanup;
     }
-    if (!raccoong_vec_intt(w_vec, RACCOONG_K)) return false;
+    if (!raccoong_vec_intt(w_vec, RACCOONG_K)) goto cleanup;
 
-    uint16_t w_qw[RACCOONG_K][RACCOONG_N];
     const int32_t Qw = (int32_t)RACCOONG_Q_W;
-    uint16_t h_unsigned[RACCOONG_K][RACCOONG_N];
     for (unsigned i = 0; i < RACCOONG_K; ++i) {
         rshift_to_qw(w_qw[i], &w_vec[i]);
         for (size_t j = 0; j < RACCOONG_N; ++j) {
@@ -1272,17 +1293,20 @@ static dogecoin_bool thrc_verify_internal(const uint8_t A_seed[RACCOONG_A_SEED_B
         }
     }
 
-    uint64_t hash_flat[RACCOONG_K * RACCOONG_N];
     qw_vec_to_u64(hash_flat, (const uint16_t (*)[RACCOONG_N])w_qw);
     uint8_t c_hash2[RACCOONG_C_HASH_BYTES];
     if (!raccoong_hash_vec(c_hash2, 'H', mu, RACCOONG_C_HASH_BYTES,
                            hash_flat, (size_t)RACCOONG_K * RACCOONG_N)) {
-        return false;
+        goto cleanup;
     }
 
     // --- 3. accept iff c_hash matches and the norm bound holds.
-    if (memcmp(c_hash, c_hash2, RACCOONG_C_HASH_BYTES) != 0) return false;
-    return check_bounds(z, (const uint16_t (*)[RACCOONG_N])h_unsigned);
+    if (memcmp(c_hash, c_hash2, RACCOONG_C_HASH_BYTES) == 0)
+        ok = check_bounds(z, (const uint16_t (*)[RACCOONG_N])h_unsigned);
+cleanup:
+    dogecoin_mem_zero(workspace, sizeof(*workspace));
+    dogecoin_free(workspace);
+    return ok;
 }
 
 /**
@@ -1311,11 +1335,17 @@ dogecoin_bool thrc_sign_with_random(const uint8_t* sk, size_t sk_len,
     if (*sig_len_inout < RACCOONG_SIG_BYTES) return false;
 
     dogecoin_bool ok = false;
+    struct {
+        polyr t_vec[RACCOONG_K], s_vec[RACCOONG_ELL], z_vec[RACCOONG_ELL];
+        int16_t h_signed[RACCOONG_K][RACCOONG_N];
+    } *workspace = dogecoin_malloc(sizeof(*workspace));
+    if (!workspace) return false;
+    polyr *t_vec = workspace->t_vec, *s_vec = workspace->s_vec;
+    polyr *z_vec = workspace->z_vec;
+    int16_t (*h_signed)[RACCOONG_N] = workspace->h_signed;
 
     // Deserialize sk = (A_seed, t, s).
     uint8_t A_seed[RACCOONG_A_SEED_BYTES];
-    polyr t_vec[RACCOONG_K];
-    polyr s_vec[RACCOONG_ELL];
     if (!deserialize_sk_into(sk, sk_len, A_seed, t_vec, s_vec)) goto out;
 
     // BUFF: tr = H(pk); mu = H(tr || msg).  pk = first PK_BYTES of sk.
@@ -1325,8 +1355,6 @@ dogecoin_bool thrc_sign_with_random(const uint8_t* sk, size_t sk_len,
     if (!raccoong_buff_mu(mu, tr, msg, msg_len)) goto out;
 
     uint8_t c_hash[RACCOONG_C_HASH_BYTES];
-    polyr z_vec[RACCOONG_ELL];
-    int16_t h_signed[RACCOONG_K][RACCOONG_N];
     if (!thrc_sign_internal(c_hash, z_vec, h_signed,
                             A_seed, t_vec, s_vec, mu, master_random)) {
         goto out;
@@ -1342,13 +1370,10 @@ dogecoin_bool thrc_sign_with_random(const uint8_t* sk, size_t sk_len,
     ok = true;
 
 out:
-    // s_vec is secret and must always be wiped. z_vec / h_signed are the
-    // public signature components; clearing them avoids leaving correlated
-    // intermediate material on the stack. t_vec, A_seed, tr, mu and
-    // c_hash are all public.
-    dogecoin_mem_zero(s_vec, sizeof(s_vec));
-    dogecoin_mem_zero(z_vec, sizeof(z_vec));
-    dogecoin_mem_zero(h_signed, sizeof(h_signed));
+    // Clear the signing workspace, including the secret share and all
+    // signature-derived scratch, before returning.
+    dogecoin_mem_zero(workspace, sizeof(*workspace));
+    dogecoin_free(workspace);
     return ok;
 }
 
@@ -1406,25 +1431,32 @@ dogecoin_bool thrc_verify(const uint8_t* pk, size_t pk_len,
     if (msg_len != 0 && !msg) return false;
     if (sig_len != RACCOONG_SIG_BYTES) return false;
 
+    struct {
+        polyr t_vec[RACCOONG_K], z_vec[RACCOONG_ELL];
+        int16_t h_signed[RACCOONG_K][RACCOONG_N];
+    } *workspace = dogecoin_malloc(sizeof(*workspace));
+    if (!workspace) return false;
+    dogecoin_bool ok = false;
     uint8_t A_seed[RACCOONG_A_SEED_BYTES];
-    polyr t_vec[RACCOONG_K];
-    if (!deserialize_pk_into(pk, pk_len, A_seed, t_vec)) return false;
+    if (!deserialize_pk_into(pk, pk_len, A_seed, workspace->t_vec)) goto cleanup;
 
     uint8_t c_hash[RACCOONG_C_HASH_BYTES];
-    polyr z_vec[RACCOONG_ELL];
-    int16_t h_signed[RACCOONG_K][RACCOONG_N];
-    if (!raccoong_deserialize_signature(c_hash, z_vec, h_signed,
+    if (!raccoong_deserialize_signature(c_hash, workspace->z_vec, workspace->h_signed,
                                         sig, sig_len)) {
-        return false;
+        goto cleanup;
     }
 
     uint8_t tr[RACCOONG_C_HASH_BYTES];
-    if (!raccoong_pk_hash(tr, pk, pk_len)) return false;
+    if (!raccoong_pk_hash(tr, pk, pk_len)) goto cleanup;
     uint8_t mu[RACCOONG_C_HASH_BYTES];
-    if (!raccoong_buff_mu(mu, tr, msg, msg_len)) return false;
+    if (!raccoong_buff_mu(mu, tr, msg, msg_len)) goto cleanup;
 
-    return thrc_verify_internal(A_seed, t_vec, c_hash, z_vec,
-                                (const int16_t (*)[RACCOONG_N])h_signed, mu);
+    ok = thrc_verify_internal(A_seed, workspace->t_vec, c_hash, workspace->z_vec,
+                              (const int16_t (*)[RACCOONG_N])workspace->h_signed, mu);
+cleanup:
+    dogecoin_mem_zero(workspace, sizeof(*workspace));
+    dogecoin_free(workspace);
+    return ok;
 }
 
 /**

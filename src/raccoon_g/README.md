@@ -207,4 +207,20 @@ from `dogecoin_random_bytes` and threads it through
 keypairs (e.g. for KAT replay) can call `raccoong_keygen_from_seed`
 directly with a caller-supplied seed. HD derivation uses HMAC-SHA512
 keyed on the chaincode (BIP-32 style), matching the upstream reference.
+Private HD derivation accepts indexes below 2^31; use the separate hardened
+flag instead of setting the high bit.
+
+The depends builds link GMP and MPFR as shared libraries. Release and Guix
+packaging must include those runtime libraries and meet their LGPL obligations;
+static libdogecoin alone does not make the resulting executable self-contained.
+
+The Gaussian sampler currently wipes MPFR significands using MPFR internal
+fields. This is not a stable MPFR API; a portability-safe secure clearing
+strategy remains necessary while this sampler is used. As a next step, evaluate
+migration to the integer-based [ctgauss](https://github.com/xanimo/ctgauss)
+sampler, which avoids MPFR and targets constant-time individual sampling
+attempts. Before migrating, independently review its security and validate its
+distribution, rounding, compiler behavior, and compatibility with the pinned
+reference and existing vectors. Its rejection count remains observable, and
+its documented numerical error bound is not formally proven.
 

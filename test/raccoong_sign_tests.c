@@ -29,12 +29,39 @@
 
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
+#include <dogecoin/mem.h>
 #include <dogecoin/random.h>
 
 #include "src/raccoon_g/thrc.h"
 
 #include "test/data/raccoong_sign_vectors.h"
+
+#ifndef _WIN32
+static void* small_stack_roundtrip(void* result)
+{
+    uint8_t* pk = malloc(RACCOONG_PK_BYTES);
+    uint8_t* sk = malloc(RACCOONG_SK_BYTES);
+    uint8_t* sig = malloc(RACCOONG_SIG_BYTES);
+    size_t sig_len = RACCOONG_SIG_BYTES;
+    *(dogecoin_bool*)result = pk && sk && sig &&
+        thrc_keygen_from_seed(kRaccoongSignKgSeed, pk, RACCOONG_PK_BYTES,
+                              sk, RACCOONG_SK_BYTES) &&
+        thrc_sign_with_random(sk, RACCOONG_SK_BYTES, kRaccoongSignMsg,
+                              RACCOONG_SIGN_MSG_LEN, kRaccoongSignMasterRandom,
+                              sig, &sig_len) &&
+        thrc_verify(pk, RACCOONG_PK_BYTES, kRaccoongSignMsg,
+                    RACCOONG_SIGN_MSG_LEN, sig, sig_len);
+    if (sk) dogecoin_mem_zero(sk, RACCOONG_SK_BYTES);
+    free(pk);
+    free(sk);
+    free(sig);
+    return NULL;
+}
+#endif
 
 static void fixed_random_init(void) {}
 
@@ -48,6 +75,19 @@ static dogecoin_bool fixed_random_bytes(uint8_t* buf, uint32_t len, uint8_t upda
 
 void test_raccoong_sign(void)
 {
+#ifndef _WIN32
+    {
+        pthread_attr_t attr;
+        pthread_t thread;
+        dogecoin_bool result = false;
+        u_assert_int_eq(pthread_attr_init(&attr), 0);
+        u_assert_int_eq(pthread_attr_setstacksize(&attr, 512 * 1024), 0);
+        u_assert_int_eq(pthread_create(&thread, &attr, small_stack_roundtrip, &result), 0);
+        u_assert_int_eq(pthread_attr_destroy(&attr), 0);
+        u_assert_int_eq(pthread_join(thread, NULL), 0);
+        u_assert_true(result);
+    }
+#endif
     /* Derive the keypair from the pinned kg_seed; must agree with the
      * existing byte-exact keypair fixture (Session 7d). */
     uint8_t* pk = (uint8_t*)malloc(RACCOONG_PK_BYTES);
