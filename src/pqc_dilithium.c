@@ -72,28 +72,6 @@ static inline void sha256_pk_msg(uint8_t out32[32],
 }
 
 /**
- * @brief This function selects the preferred liboqs algorithm
- * name for Dilithium2-level security (ML-DSA-44 or Dilithium2).
- *
- * @return The algorithm name string, or NULL if unavailable.
- */
-static const char* get_dilithium2_alg_name(void) {
-#ifdef USE_LIBOQS
-    OQS_SIG* alg = OQS_SIG_new("ML-DSA-44");
-    if (alg) {
-        OQS_SIG_free(alg);
-        return "ML-DSA-44";
-    }
-    alg = OQS_SIG_new("Dilithium2");
-    if (alg) {
-        OQS_SIG_free(alg);
-        return "Dilithium2";
-    }
-#endif
-    return NULL;
-}
-
-/**
  * @brief This function computes a 32-byte Dilithium2 commitment
  * as SHA256(pk || sig).
  *
@@ -190,8 +168,8 @@ dogecoin_bool dogecoin_tx_extract_dilithium2_commit(const dogecoin_tx* tx, uint8
 #ifdef USE_LIBOQS
 
 /**
- * @brief This function generates a Dilithium2 (ML-DSA-44
- * compatible) keypair via liboqs and allocates the public
+ * @brief This function generates a Dilithium2 (ML-DSA-44)
+ * keypair via liboqs and allocates the public
  * and secret key buffers.
  *
  * @param pk The pointer to receive the allocated public key.
@@ -207,11 +185,7 @@ dogecoin_bool dogecoin_dilithium2_keypair(uint8_t** pk, size_t* pk_len,
     if (!pk || !pk_len || !sk || !sk_len) {
         return false;
     }
-    const char* alg_name = get_dilithium2_alg_name();
-    if (!alg_name) {
-        return false;
-    }
-    OQS_SIG* alg = OQS_SIG_new(alg_name);
+    OQS_SIG* alg = OQS_SIG_new("ML-DSA-44");
     if (!alg) {
         return false;
     }
@@ -243,7 +217,7 @@ dogecoin_bool dogecoin_dilithium2_keypair(uint8_t** pk, size_t* pk_len,
 
 /**
  * @brief This function signs a message with a Dilithium2
- * secret key and allocates the signature buffer.
+ * (ML-DSA-44, empty context) secret key and allocates the signature buffer.
  *
  * @param sk The pointer to the secret key.
  * @param sk_len The length of the secret key.
@@ -261,11 +235,7 @@ dogecoin_bool dogecoin_dilithium2_sign(const uint8_t* sk, size_t sk_len,
     if (!sk || !msg || !sig_out || !sig_len) {
         return false;
     }
-    const char* alg_name = get_dilithium2_alg_name();
-    if (!alg_name) {
-        return false;
-    }
-    OQS_SIG* alg = OQS_SIG_new(alg_name);
+    OQS_SIG* alg = OQS_SIG_new("ML-DSA-44");
     if (!alg) {
         return false;
     }
@@ -294,8 +264,8 @@ dogecoin_bool dogecoin_dilithium2_sign(const uint8_t* sk, size_t sk_len,
 }
 
 /**
- * @brief This function verifies a Dilithium2 signature
- * against a public key and message.
+ * @brief This function verifies a Dilithium2 (ML-DSA-44,
+ * empty context) signature against a public key and message.
  *
  * @param pk The pointer to the public key.
  * @param pk_len The length of the public key.
@@ -313,11 +283,7 @@ dogecoin_bool dogecoin_dilithium2_verify(const uint8_t* pk, size_t pk_len,
     if (!pk || !msg || !sig) {
         return false;
     }
-    const char* alg_name = get_dilithium2_alg_name();
-    if (!alg_name) {
-        return false;
-    }
-    OQS_SIG* alg = OQS_SIG_new(alg_name);
+    OQS_SIG* alg = OQS_SIG_new("ML-DSA-44");
     if (!alg) {
         return false;
     }
@@ -329,6 +295,55 @@ dogecoin_bool dogecoin_dilithium2_verify(const uint8_t* pk, size_t pk_len,
     OQS_STATUS st = OQS_SIG_verify(alg, msg, msg_len, sig, sig_len, pk);
     OQS_SIG_free(alg);
     return st == OQS_SUCCESS;
+}
+
+static const uint8_t phase1_context[] = "dogecoin-pqc-commitment-v1";
+
+dogecoin_bool dogecoin_mldsa44_phase1_sign(const uint8_t* sk, size_t sk_len,
+                                          const uint8_t* msg, size_t msg_len,
+                                          uint8_t** sig, size_t* sig_len)
+{
+    if (!sk || !msg || !sig || !sig_len) return false;
+    OQS_SIG* alg = OQS_SIG_new("ML-DSA-44");
+    if (!alg) return false;
+    if (!alg->sig_with_ctx_support || sk_len != alg->length_secret_key) {
+        OQS_SIG_free(alg);
+        return false;
+    }
+    uint8_t* result = dogecoin_malloc(alg->length_signature);
+    if (!result) {
+        OQS_SIG_free(alg);
+        return false;
+    }
+    size_t result_len = 0;
+    OQS_STATUS status = OQS_SIG_sign_with_ctx_str(
+        alg, result, &result_len, msg, msg_len, phase1_context, sizeof(phase1_context) - 1, sk);
+    OQS_SIG_free(alg);
+    if (status != OQS_SUCCESS) {
+        dogecoin_free(result);
+        return false;
+    }
+    *sig = result;
+    *sig_len = result_len;
+    return true;
+}
+
+dogecoin_bool dogecoin_mldsa44_phase1_verify(const uint8_t* pk, size_t pk_len,
+                                            const uint8_t* msg, size_t msg_len,
+                                            const uint8_t* sig, size_t sig_len)
+{
+    if (!pk || !msg || !sig) return false;
+    OQS_SIG* alg = OQS_SIG_new("ML-DSA-44");
+    if (!alg) return false;
+    if (!alg->sig_with_ctx_support || pk_len != alg->length_public_key ||
+        sig_len != alg->length_signature) {
+        OQS_SIG_free(alg);
+        return false;
+    }
+    OQS_STATUS status = OQS_SIG_verify_with_ctx_str(
+        alg, msg, msg_len, sig, sig_len, phase1_context, sizeof(phase1_context) - 1, pk);
+    OQS_SIG_free(alg);
+    return status == OQS_SUCCESS;
 }
 
 #endif

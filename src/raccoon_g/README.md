@@ -1,13 +1,32 @@
 # Raccoon-G-44 — in-tree port
 
 > ⚠ **Experimental.** This directory is the in-tree C port of the
-> Raccoon-G-44 post-quantum threshold signature scheme. The byte-exact KAT
-> gate against the upstream Python reference now passes for every staged
-> component, `raccoong_is_ready()` returns `true`, and the libdogecoin
-> Raccoon-G-44 entry points in `src/pqc_raccoon.c` route here when the
-> library is configured with `--enable-raccoon-g`. The implementation has
-> not been third-party audited and the upstream protocol may still evolve;
-> treat as not-for-production until that audit lands.
+> Raccoon-G-44 post-quantum threshold signature scheme. **Do not use it to
+> generate, derive, or sign with real keys.** Passing reference vectors is
+> not a security review. `raccoong_is_ready()` indicates implementation
+> availability, not production readiness.
+
+## Production blockers
+
+- Non-hardened HD derivation is available for watch-only paths and matches
+  private derivation. As in BIP32, disclosure of a non-hardened child secret
+  together with its chaincode allows recovery of the parent secret; use
+  hardened boundaries where that tradeoff is unacceptable. Public derivation
+  rejects hardened indices; the `*_with_chaincode` variants return the child
+  chaincode for continued derivation.
+- Signing uses fresh RNG output directly as the sampling seed, as in the
+  pinned reference. Weak or repeated randomness can expose secret keys.
+  The reference unrounded-key signer does not check the verifier's bounds
+  before returning a signature; verification can reject its output.
+- MPFR significands are wiped before clearing temporaries. Secret handling,
+  scratch-buffer lifetime, and thread-safety still need independent review.
+- Win64 Gaussian sampling previously narrowed 64-bit inputs and outputs to
+  32-bit `long`; the conversion was corrected, but Windows signature and
+  interoperability testing remain required.
+- Depends builds GMP and MPFR as shared libraries. Release packaging must
+  include the shared libraries and satisfy their LGPL distribution terms.
+
+These are in addition to the need for independent cryptographic review.
 
 ## Upstream reference
 
@@ -48,9 +67,9 @@ against vectors generated from upstream by
 
 ## Release-blocking gate
 
-The port ships **only if** every fixture in
-`test/data/raccoong_kat.json` (and its per-component sibling fixtures
-under `test/data/raccoong_*_vectors.h`) passes byte-exactly. Specifically:
+The port must not ship unless the keypair and top-level sign/verify KATs
+and every per-component fixture under `test/data/raccoong_*_vectors.h` pass
+byte-exactly and the production blockers above have been resolved. Specifically:
 
 1. `polyr` round-trip (de)serialization equals upstream for every committed
    sample.
@@ -85,8 +104,8 @@ under `test/data/raccoong_*_vectors.h`) passes byte-exactly. Specifically:
     BUFF `mu`, challenge poly) reproduce upstream byte-exactly for the
     pinned seed, and reject tampered signatures and wrong-pk verifies.
 
-Any single failure of the gate stops the port; we will not ship a Raccoon-G
-backend that disagrees with the reference.
+Any single fixture failure stops the port. Passing these fixtures alone does
+not establish security or production readiness.
 
 ## Why GMP / MPFR in `depends/`
 
@@ -138,9 +157,13 @@ checked in alongside the regenerator script:
 - `contrib/raccoon_g/gen_buff_mu_vectors.py`  — generator (BUFF mu)
 - `contrib/raccoon_g/gen_sign_vectors.py`     — generator (sign/verify KAT)
 - `test/data/raccoong_*_vectors.h`            — generated C-array fixtures
-- `test/data/raccoong_kat.json`               — top-level sign/verify
-  KAT bundle consumed by `test/raccoong_sign_tests.c`, including a
-  tampered-signature reject case.
+
+The top-level sign/verify KAT is `test/data/raccoong_sign_vectors.h`, consumed
+by `test/raccoong_sign_tests.c`. It checks a deterministic signature against
+the pinned upstream unrounded-key signer, verifies the expected signature,
+and rejects tampered signatures and messages. The signature uses this port's
+fixed-width encoding, not the upstream compressed encoding. The keypair KAT
+is `test/data/raccoong_keypair_vectors.h`.
 
 To regenerate:
 
@@ -184,4 +207,20 @@ from `dogecoin_random_bytes` and threads it through
 keypairs (e.g. for KAT replay) can call `raccoong_keygen_from_seed`
 directly with a caller-supplied seed. HD derivation uses HMAC-SHA512
 keyed on the chaincode (BIP-32 style), matching the upstream reference.
+Private HD derivation accepts indexes below 2^31; use the separate hardened
+flag instead of setting the high bit.
+
+The depends builds link GMP and MPFR as shared libraries. Release and Guix
+packaging must include those runtime libraries and meet their LGPL obligations;
+static libdogecoin alone does not make the resulting executable self-contained.
+
+The Gaussian sampler currently wipes MPFR significands using MPFR internal
+fields. This is not a stable MPFR API; a portability-safe secure clearing
+strategy remains necessary while this sampler is used. As a next step, evaluate
+migration to the integer-based [ctgauss](https://github.com/xanimo/ctgauss)
+sampler, which avoids MPFR and targets constant-time individual sampling
+attempts. Before migrating, independently review its security and validate its
+distribution, rounding, compiler behavior, and compatibility with the pinned
+reference and existing vectors. Its rejection count remains observable, and
+its documented numerical error bound is not formally proven.
 

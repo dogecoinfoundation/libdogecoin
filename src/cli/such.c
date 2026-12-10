@@ -30,6 +30,8 @@
 #include <inttypes.h>
 #include <assert.h>
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #ifndef _MSC_VER
 #include <getopt.h>
 #include <unistd.h>
@@ -766,6 +768,9 @@ static struct option long_options[] =
         {"privkey", required_argument, NULL, 'p'},
         {"sk_file", required_argument, NULL, 0x100},
         {"sk-file", required_argument, NULL, 0x100},
+        {"wif-file", required_argument, NULL, 0x103},
+        {"txr-template", required_argument, NULL, 0x101},
+        {"carrier-value", required_argument, NULL, 0x102},
         {"pubkey", required_argument, NULL, 'k'},
         {"derived_path", required_argument, NULL, 'm'},
         {"sighash", required_argument, NULL, 'h'},
@@ -850,6 +855,8 @@ static void print_usage()
     printf("dilithium2_sign (requires -p <dilithium2_secret_key_hex>|--sk-file <path> and -x <message_hex|tx_sighash_hex>),\n");
     printf("dilithium2_verify (requires -k <dilithium2_public_key_hex> -x <message_hex|tx_sighash_hex> -s <signature_hex>),\n");
     printf("dilithium2_commit (requires -k <dilithium2_public_key_hex> -s <signature_hex>),\n");
+    printf("mldsa44_sign (Phase 1 pure ML-DSA-44 with dogecoin-pqc-commitment-v1 context; requires -p <secret_key_hex>|--sk-file <path> and -x <message_hex>),\n");
+    printf("mldsa44_verify (Phase 1 pure ML-DSA-44 with dogecoin-pqc-commitment-v1 context; requires -k <public_key_hex> -x <message_hex> -s <signature_hex>),\n");
 #endif
 #ifdef USE_RACCOON_G
     printf("raccoong_keygen (generates Raccoon-G-44 keypair),\n");
@@ -872,6 +879,13 @@ static void print_usage()
 #endif
 #ifdef USE_RACCOON_G
     printf("raccoong_add_commit_and_carrier_tx (requires -x <raw_tx_hex> -m <raccoong_commitment_hex> -k <raccoong_pubkey_hex> -s <raccoong_signature_hex> [-h <carrier_value_koinu, default 100000000>]),\n");
+#endif
+#if defined(USE_LIBOQS) || defined(USE_RACCOON_G)
+    printf("pqc v2 builder commands take -x <tx_hex> -s <authenticated_input0_prevout_script_hex> -k <pq_public_key_hex> -m <pq_signature_hex> --wif-file <path> -i <restore_output_index>; commit builders also accept --carrier-value <koinu>, reveal builders require --txr-template <unsigned_tx_r_hex>.\n");
+    printf("falcon_v2_build_commit_tx, falcon_v2_build_reveal_tx, mldsa44_v2_build_commit_tx, mldsa44_v2_build_reveal_tx,\n");
+#ifdef USE_RACCOON_G
+    printf("raccoong_v2_build_commit_tx, raccoong_v2_build_reveal_tx,\n");
+#endif
 #endif
 #ifdef USE_ZK_CARRIER
     printf("zk_encode_payload (requires -m <mode 0=groth16|1=plonk|2=stark> -i <circuit_id_hex> -k <public_inputs_hex> -s <proof_hex>),\n");
@@ -1185,7 +1199,85 @@ static dogecoin_bool such_tx_add_commit_and_carrier_outputs(
     dogecoin_free(full);
     return true;
 }
+
+static dogecoin_bool such_hex_to_bytes(const char* hex, uint8_t** out, size_t* out_len)
+{
+    if (!hex || !out || !out_len) return false;
+    *out = NULL;
+    *out_len = 0;
+    size_t hex_len = strlen(hex);
+    if (!hex_len || (hex_len & 1) || hex_len > 2 * 1024 * 1024) return false;
+    for (size_t i = 0; i < hex_len; ++i)
+        if (!isxdigit((unsigned char)hex[i])) return false;
+    uint8_t* bytes = dogecoin_malloc(hex_len / 2);
+    if (!bytes) return false;
+    size_t decoded = 0;
+    utils_hex_to_bin(hex, bytes, hex_len, &decoded);
+    if (decoded != hex_len / 2) {
+        dogecoin_free(bytes);
+        return false;
+    }
+    *out = bytes;
+    *out_len = decoded;
+    return true;
+}
+
+static dogecoin_tx* such_tx_from_hex(const char* hex)
+{
+    uint8_t* raw = NULL;
+    size_t raw_len = 0, consumed = 0;
+    if (!such_hex_to_bytes(hex, &raw, &raw_len)) return NULL;
+    dogecoin_tx* tx = dogecoin_tx_new();
+    dogecoin_bool ok = tx && dogecoin_tx_deserialize(raw, raw_len, tx, &consumed) &&
+                       consumed == raw_len;
+    dogecoin_free(raw);
+    if (!ok) {
+        if (tx) dogecoin_tx_free(tx);
+        return NULL;
+    }
+    return tx;
+}
+
+static dogecoin_bool such_pqc_v2_command_tag(const char* cmd, uint8_t tag4[4],
+                                             dogecoin_bool* reveal)
+{
+    if (!cmd || !tag4 || !reveal) return false;
+    const char* suffix = strstr(cmd, "_v2_build_commit_tx");
+    if (suffix) {
+        *reveal = false;
+    } else if ((suffix = strstr(cmd, "_v2_build_reveal_tx")) != NULL) {
+        *reveal = true;
+    } else {
+        return false;
+    }
+    size_t prefix_len = (size_t)(suffix - cmd);
+    dogecoin_bool found = false;
+#ifdef USE_LIBOQS
+    if (prefix_len == 6 && !strncmp(cmd, "falcon", 6)) {
+        memcpy(tag4, "FLC1", 4);
+        found = true;
+    } else if ((prefix_len == 10 && !strncmp(cmd, "dilithium2", 10)) ||
+               (prefix_len == 7 && !strncmp(cmd, "mldsa44", 7))) {
+        memcpy(tag4, "DIL2", 4);
+        found = true;
+    }
 #endif
+#ifdef USE_RACCOON_G
+    if (!found && prefix_len == 8 && !strncmp(cmd, "raccoong", 8)) {
+        memcpy(tag4, "RCG4", 4);
+        found = true;
+    }
+#endif
+    return found;
+}
+#endif
+
+static char wif_file_key[PRIVKEYWIFLEN];
+
+static void clear_wif_file_key(void)
+{
+    dogecoin_mem_zero(wif_file_key, sizeof(wif_file_key));
+}
 
 int main(int argc, char* argv[])
     {
@@ -1198,6 +1290,7 @@ int main(int argc, char* argv[])
        secret bytes through /proc/<pid>/cmdline on multi-user hosts and in CI
        runners. Mutually exclusive with passing the secret directly via -p. */
     char* sk_file = 0;
+    const char* wif_file = NULL;
 #if !defined(USE_LIBOQS) && !defined(USE_RACCOON_G)
     /* sk_file is consumed by PQC sign/derive command branches only; mark it
        read here so default builds without a PQC backend do not warn about
@@ -1227,6 +1320,8 @@ int main(int argc, char* argv[])
 
     char* txhex = 0;
     char* scripthex = 0;
+    char* txr_template_hex = 0;
+    uint64_t carrier_value_koinu = 100000000;
     uint32_t inputindex = 0;
     int sighashtype = 1;
     dogecoin_mem_zero(&pkey, sizeof(pkey));
@@ -1240,6 +1335,21 @@ int main(int argc, char* argv[])
                     break;
                 case 0x100:
                     sk_file = optarg;
+                    break;
+                case 0x101:
+                    txr_template_hex = optarg;
+                    break;
+                case 0x102: {
+                    char* end = NULL;
+                    errno = 0;
+                    unsigned long long parsed = strtoull(optarg, &end, 10);
+                    if (errno || !end || *end || parsed > INT64_MAX)
+                        return showError("Invalid --carrier-value (must be 0..INT64_MAX koinu)\n");
+                    carrier_value_koinu = (uint64_t)parsed;
+                    break;
+                }
+                case 0x103:
+                    wif_file = optarg;
                     break;
                 case 'c':
                     cmd = optarg;
@@ -1352,6 +1462,32 @@ int main(int argc, char* argv[])
         exit(EXIT_FAILURE);
         }
 
+    if (wif_file) {
+        if (pkey || sk_file)
+            return showError("--wif-file cannot be combined with -p or --sk-file\n");
+        FILE* file = fopen(wif_file, "rb");
+        if (!file) return showError("Cannot open WIF file\n");
+        size_t len = 0;
+        int c;
+        while ((c = fgetc(file)) != EOF && !isspace((unsigned char)c)) {
+            if (len + 1 >= sizeof(wif_file_key) || c == '\0') break;
+            wif_file_key[len++] = (char)c;
+        }
+        dogecoin_bool valid = c == EOF || isspace((unsigned char)c);
+        while (valid && c != EOF) {
+            if (!isspace((unsigned char)c)) valid = false;
+            else c = fgetc(file);
+        }
+        if (ferror(file)) valid = false;
+        if (fclose(file) != 0) valid = false;
+        if (!valid || len < 50 || atexit(clear_wif_file_key) != 0) {
+            clear_wif_file_key();
+            return showError("Invalid WIF file\n");
+        }
+        wif_file_key[len] = '\0';
+        pkey = wif_file_key;
+    }
+
     /* start ECC context */
     dogecoin_ecc_start();
 
@@ -1373,6 +1509,7 @@ int main(int argc, char* argv[])
             "pqc_carrier_mkpart",
             "falcon_sign", "falcon_verify", "falcon_commit",
             "dilithium2_sign", "dilithium2_verify", "dilithium2_commit",
+            "mldsa44_sign", "mldsa44_verify",
             "raccoong_sign", "raccoong_verify", "raccoong_commit",
             "raccoong_hd_derive", "raccoong_hd_derive_pub",
             NULL
@@ -2857,7 +2994,9 @@ int main(int argc, char* argv[])
         dogecoin_free(pk);
         dogecoin_free(sk);
     }
-    else if (strcmp(cmd, "dilithium2_sign") == 0) {
+    else if (strcmp(cmd, "dilithium2_sign") == 0 ||
+             strcmp(cmd, "mldsa44_sign") == 0) {
+        dogecoin_bool phase1_context = strcmp(cmd, "mldsa44_sign") == 0;
         dogecoin_bool sk_hex_owned = false;
         char* sk_hex = such_resolve_sk_hex(pkey, sk_file, &sk_hex_owned);
         if (!sk_hex) return showError("Missing secret key (use -p <hex> or --sk-file <path>)\n");
@@ -2876,18 +3015,27 @@ int main(int argc, char* argv[])
         utils_hex_to_bin(txhex, msg, strlen(txhex), &msg_outlen);
         if (msg_outlen != msg_len) { dogecoin_free(sk); dogecoin_free(msg); return showError("Invalid message hex\n"); }
         uint8_t* sig = NULL; size_t sig_len = 0;
-        if (!dogecoin_dilithium2_sign(sk, sk_len, msg, msg_len, &sig, &sig_len)) {
+        dogecoin_bool signed_ok = phase1_context
+            ? dogecoin_mldsa44_phase1_sign(sk, sk_len, msg, msg_len, &sig, &sig_len)
+            : dogecoin_dilithium2_sign(sk, sk_len, msg, msg_len, &sig, &sig_len);
+        if (!signed_ok) {
             dogecoin_free(sk); dogecoin_free(msg);
-            return showError("Failed to sign message with Dilithium2\n");
+            return showError(phase1_context
+                ? "Failed to sign message with Phase 1 ML-DSA-44\n"
+                : "Failed to sign message with Dilithium2\n");
         }
         char* sig_hex = utils_uint8_to_hex(sig, sig_len);
-        printf("\n=== Dilithium2 Signature Generated ===\n");
+        printf(phase1_context
+            ? "\n=== ML-DSA-44 Phase 1 Signature Generated ===\n"
+            : "\n=== Dilithium2 Signature Generated ===\n");
         printf("signature:   %s\n", sig_hex);
         printf("sig length:  %zu bytes\n", sig_len);
         printf("msg length:  %zu bytes\n", msg_len);
         dogecoin_free(sk); dogecoin_free(msg); dogecoin_free(sig);
     }
-    else if (strcmp(cmd, "dilithium2_verify") == 0) {
+    else if (strcmp(cmd, "dilithium2_verify") == 0 ||
+             strcmp(cmd, "mldsa44_verify") == 0) {
+        dogecoin_bool phase1_context = strcmp(cmd, "mldsa44_verify") == 0;
         if (!pubkey) return showError("Missing public key (use -k)\n");
         if (!txhex) return showError("Missing message (use -x)\n");
         if (!scripthex) return showError("Missing signature (use -s)\n");
@@ -2909,8 +3057,12 @@ int main(int argc, char* argv[])
         size_t sig_outlen = 0;
         utils_hex_to_bin(scripthex, sig, strlen(scripthex), &sig_outlen);
         if (sig_outlen != sig_len) { dogecoin_free(pk); dogecoin_free(msg); dogecoin_free(sig); return showError("Invalid signature hex\n"); }
-        dogecoin_bool verified = dogecoin_dilithium2_verify(pk, pk_len, msg, msg_len, sig, sig_len);
-        printf("\n=== Dilithium2 Verification Result ===\n");
+        dogecoin_bool verified = phase1_context
+            ? dogecoin_mldsa44_phase1_verify(pk, pk_len, msg, msg_len, sig, sig_len)
+            : dogecoin_dilithium2_verify(pk, pk_len, msg, msg_len, sig, sig_len);
+        printf(phase1_context
+            ? "\n=== ML-DSA-44 Phase 1 Verification Result ===\n"
+            : "\n=== Dilithium2 Verification Result ===\n");
         printf("%s\n", verified ? "✓ VERIFIED: Signature is valid!" : "✗ FAILED: Signature is invalid!");
         dogecoin_free(pk); dogecoin_free(msg); dogecoin_free(sig);
         if (!verified) { dogecoin_ecc_stop(); return 1; }
@@ -3085,17 +3237,21 @@ int main(int argc, char* argv[])
         if (cc_outlen != DOGECOIN_PQC_RACCOON_CHAINCODE_LEN) { dogecoin_free(psk); dogecoin_free(ppk); return showError("Invalid chaincode hex\n"); }
         uint8_t* child_pk = NULL; uint8_t* child_sk = NULL;
         size_t child_pk_len = 0; size_t child_sk_len = 0;
+        uint8_t child_chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN];
         int hardened = 0;
         if (change_level) {
             hardened = atoi(change_level) ? 1 : 0;
         }
-        if (!dogecoin_raccoong44_hd_derive_priv(psk, psk_len, ppk, ppk_len, chaincode, inputindex, hardened, &child_sk, &child_sk_len, &child_pk, &child_pk_len)) {
+        if (!dogecoin_raccoong44_hd_derive_priv_with_chaincode(
+                psk, psk_len, ppk, ppk_len, chaincode, inputindex, hardened,
+                child_chaincode, &child_sk, &child_sk_len, &child_pk, &child_pk_len)) {
             dogecoin_free(psk);
             dogecoin_free(ppk);
             return showError("Raccoon-G-44 private child derivation failed\n");
         }
         char* child_pk_hex = dogecoin_malloc(child_pk_len * 2 + 1);
         char* child_sk_hex = dogecoin_malloc(child_sk_len * 2 + 1);
+        char child_chaincode_hex[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN * 2 + 1];
         if (!child_pk_hex || !child_sk_hex) {
             if (child_pk_hex) dogecoin_free(child_pk_hex);
             if (child_sk_hex) dogecoin_free(child_sk_hex);
@@ -3107,10 +3263,12 @@ int main(int argc, char* argv[])
         }
         utils_bin_to_hex(child_pk, child_pk_len, child_pk_hex);
         utils_bin_to_hex(child_sk, child_sk_len, child_sk_hex);
+        utils_bin_to_hex(child_chaincode, sizeof(child_chaincode), child_chaincode_hex);
         printf("\n=== Raccoon-G-44 HD Child Key (Private Derivation) ===\n");
         printf("child index: %u%s\n", inputindex, hardened ? " (hardened)" : "");
         printf("child public key:  %s\n", child_pk_hex);
         printf("child secret key:  %s\n", child_sk_hex);
+        printf("child chaincode:   %s\n", child_chaincode_hex);
         dogecoin_free(psk);
         dogecoin_free(ppk);
         dogecoin_free(child_pk);
@@ -3136,22 +3294,28 @@ int main(int argc, char* argv[])
             dogecoin_free(ppk);
             return showError("raccoong_hd_derive_pub does not support hardened indices\n");
         }
+        uint8_t child_chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN];
         uint8_t* child_pk = NULL;
         size_t child_pk_len = 0;
-        if (!dogecoin_raccoong44_hd_derive_pub(ppk, ppk_len, chaincode, inputindex, &child_pk, &child_pk_len)) {
+        if (!dogecoin_raccoong44_hd_derive_pub_with_chaincode(
+                ppk, ppk_len, chaincode, inputindex, child_chaincode,
+                &child_pk, &child_pk_len)) {
             dogecoin_free(ppk);
             return showError("Raccoon-G-44 public child derivation failed\n");
         }
         char* child_pk_hex = dogecoin_malloc(child_pk_len * 2 + 1);
+        char child_chaincode_hex[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN * 2 + 1];
         if (!child_pk_hex) {
             dogecoin_free(ppk);
             dogecoin_free(child_pk);
             return showError("Failed to allocate child public key hex buffer\n");
         }
         utils_bin_to_hex(child_pk, child_pk_len, child_pk_hex);
+        utils_bin_to_hex(child_chaincode, sizeof(child_chaincode), child_chaincode_hex);
         printf("\n=== Raccoon-G-44 HD Child Key (Public Derivation) ===\n");
         printf("child index: %u\n", inputindex);
         printf("child public key:  %s\n", child_pk_hex);
+        printf("child chaincode:   %s\n", child_chaincode_hex);
         dogecoin_free(ppk);
         dogecoin_free(child_pk);
         dogecoin_free(child_pk_hex);
@@ -3327,6 +3491,116 @@ int main(int argc, char* argv[])
         dogecoin_tx_free(tx);
     }
 #endif /* USE_RACCOON_G */
+#if defined(USE_LIBOQS) || defined(USE_RACCOON_G)
+    else if (
+#ifdef USE_LIBOQS
+             strcmp(cmd, "falcon_v2_build_commit_tx") == 0 ||
+             strcmp(cmd, "falcon_v2_build_reveal_tx") == 0 ||
+             strcmp(cmd, "dilithium2_v2_build_commit_tx") == 0 ||
+             strcmp(cmd, "dilithium2_v2_build_reveal_tx") == 0 ||
+             strcmp(cmd, "mldsa44_v2_build_commit_tx") == 0 ||
+             strcmp(cmd, "mldsa44_v2_build_reveal_tx") == 0 ||
+#endif
+#ifdef USE_RACCOON_G
+             strcmp(cmd, "raccoong_v2_build_commit_tx") == 0 ||
+             strcmp(cmd, "raccoong_v2_build_reveal_tx") == 0 ||
+#endif
+             0) {
+        uint8_t tag4[4];
+        dogecoin_bool is_reveal = false;
+        if (!such_pqc_v2_command_tag(cmd, tag4, &is_reveal)) {
+            return showError("Unsupported v2 carrier command\n");
+        }
+        if (!txhex || !scripthex || !pubkey || !derived_path || !pkey ||
+            inputindex > UINT8_MAX || (is_reveal && !txr_template_hex) ||
+            (!is_reveal && carrier_value_koinu == 0))
+            return showError("v2 builders require -x, -s, -k, -m, -p, -i, and for reveals --txr-template\n");
+
+        dogecoin_tx* tx = such_tx_from_hex(txhex);
+        dogecoin_tx* txr_template = is_reveal ? such_tx_from_hex(txr_template_hex) : NULL;
+        uint8_t *script_bytes = NULL, *pq_pk = NULL, *pq_sig = NULL;
+        size_t script_len = 0, pq_pk_len = 0, pq_sig_len = 0;
+        cstring* prev_script = NULL;
+        dogecoin_tx* out_tx = NULL;
+        dogecoin_key sender_key;
+        dogecoin_pubkey sender_pubkey;
+        dogecoin_privkey_init(&sender_key);
+        dogecoin_pubkey_init(&sender_pubkey);
+
+        const char* error = "Failed to build v2 carrier transaction\n";
+        dogecoin_bool ok = tx != NULL && (!is_reveal || txr_template != NULL);
+        if (!ok) error = "Invalid transaction hex\n";
+        if (ok && !such_hex_to_bytes(scripthex, &script_bytes, &script_len)) {
+            ok = false;
+            error = "Invalid previous-output script hex\n";
+        }
+        if (ok && !such_hex_to_bytes(pubkey, &pq_pk, &pq_pk_len)) {
+            ok = false;
+            error = "Invalid PQ public-key hex\n";
+        }
+        if (ok && !such_hex_to_bytes(derived_path, &pq_sig, &pq_sig_len)) {
+            ok = false;
+            error = "Invalid PQ signature hex\n";
+        }
+        if (ok) {
+            prev_script = cstr_new_buf(script_bytes, script_len);
+            ok = prev_script != NULL;
+            if (!ok) error = "Failed to allocate previous-output script\n";
+        }
+        if (ok) {
+            ok = dogecoin_privkey_decode_wif(pkey, chain, &sender_key);
+            if (ok) {
+                dogecoin_pubkey_from_key(&sender_key, &sender_pubkey);
+                ok = sender_pubkey.compressed &&
+                     dogecoin_ecc_verify_pubkey(sender_pubkey.pubkey, true);
+            }
+            if (!ok) error = "Invalid or unsupported sender WIF key\n";
+        }
+        if (ok && is_reveal) {
+            ok = dogecoin_pqc_carrier_v2_build_reveal_tx(
+                tx, txr_template, prev_script, tag4, (uint8_t)inputindex,
+                &sender_key, pq_pk, pq_pk_len, pq_sig, pq_sig_len, &out_tx);
+            if (!ok) error = "Failed to build v2 reveal transaction\n";
+        } else if (ok) {
+            ok = dogecoin_pqc_carrier_v2_build_commit_tx(
+                tx, prev_script, tag4, (uint8_t)inputindex,
+                carrier_value_koinu, &sender_pubkey, pq_pk, pq_pk_len,
+                pq_sig, pq_sig_len, &out_tx);
+            if (!ok) error = "Failed to build v2 commitment transaction\n";
+        }
+
+        if (ok) {
+            cstring* serialized = cstr_new_sz(1024);
+            ok = serialized != NULL;
+            if (ok) {
+                dogecoin_tx_serialize(serialized, out_tx);
+                ok = serialized->len > 0;
+            }
+            if (ok) {
+                char* tx_out_hex = dogecoin_malloc(serialized->len * 2 + 1);
+                if (tx_out_hex) {
+                    utils_bin_to_hex((const unsigned char*)serialized->str,
+                                     serialized->len, tx_out_hex);
+                    printf("%s: %s\n", is_reveal ? "TX_R" : "TX_C", tx_out_hex);
+                    dogecoin_free(tx_out_hex);
+                } else {
+                    ok = false;
+                }
+            }
+            if (serialized) cstr_free(serialized, true);
+        }
+
+        dogecoin_privkey_cleanse(&sender_key);
+        if (tx) dogecoin_tx_free(tx);
+        if (txr_template) dogecoin_tx_free(txr_template);
+        if (out_tx) dogecoin_tx_free(out_tx);
+        if (prev_script) cstr_free(prev_script, true);
+        if (script_bytes) dogecoin_free(script_bytes);
+        if (pq_pk) dogecoin_free(pq_pk);
+        if (pq_sig) dogecoin_free(pq_sig);
+        if (!ok) return showError(error);
+    }
+#endif
     else if (
 #ifdef USE_LIBOQS
              strcmp(cmd, "falcon_add_commit_and_carrier_tx") == 0 ||

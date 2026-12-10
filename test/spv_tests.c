@@ -45,10 +45,131 @@
 #include <dogecoin/headersdb_file.h>
 #include <dogecoin/net.h>
 #include <dogecoin/protocol.h>
+#include <dogecoin/key.h>
+#include <dogecoin/mem.h>
+#include <dogecoin/pqc_carrier.h>
 #include <dogecoin/serialize.h>
 #include <dogecoin/spv.h>
 #include <dogecoin/utils.h>
 #include <dogecoin/validation.h>
+#include <dogecoin/wallet.h>
+#ifdef USE_LIBOQS
+#include <dogecoin/pqc_dilithium.h>
+#endif
+
+#if defined(USE_LIBOQS) && defined(USE_TESTS)
+static void spv_test_wallet_add_tx(dogecoin_wallet* wallet,
+                                  const dogecoin_tx* tx, uint32_t height)
+{
+    dogecoin_wtx* wtx = dogecoin_wallet_wtx_new();
+    u_assert_true(wtx != NULL);
+    dogecoin_tx_copy(wtx->tx, tx);
+    wtx->height = height;
+    u_assert_true(dogecoin_wallet_add_wtx_move(wallet, wtx));
+}
+
+static dogecoin_wallet* spv_test_wallet_new(void)
+{
+    dogecoin_wallet* wallet = dogecoin_wallet_new(&dogecoin_chainparams_main);
+    if (!wallet) return NULL;
+    wallet->dbfile = tmpfile();
+    if (!wallet->dbfile) {
+        dogecoin_wallet_free(wallet);
+        return NULL;
+    }
+    return wallet;
+}
+
+void test_spv_pqc_v2_wallet_reveal(void)
+{
+    dogecoin_key key;
+    dogecoin_pubkey pub;
+    dogecoin_privkey_init(&key);
+    u_assert_true(dogecoin_privkey_gen(&key));
+    dogecoin_pubkey_init(&pub);
+    dogecoin_pubkey_from_key(&key, &pub);
+
+    dogecoin_tx* parent = dogecoin_tx_new();
+    u_assert_true(dogecoin_tx_add_p2pkh_out(parent, 5000000000, &pub));
+    uint256_t parent_hash;
+    dogecoin_tx_hash(parent, parent_hash);
+    dogecoin_tx* base = dogecoin_tx_new();
+    dogecoin_tx_in* base_in = dogecoin_tx_in_new();
+    base_in->script_sig = cstr_new_sz(0);
+    memcpy(base_in->prevout.hash, parent_hash, sizeof(parent_hash));
+    base_in->prevout.n = 0;
+    u_assert_true(vector_add(base->vin, base_in));
+    u_assert_true(dogecoin_tx_add_p2pkh_out(base, 100000000, &pub));
+    u_assert_true(dogecoin_tx_add_p2pkh_out(base, 3000000000, &pub));
+    dogecoin_tx_out* prevout = vector_idx(parent->vout, 0);
+
+    uint8_t sighash[32];
+    u_assert_true(dogecoin_tx_sighash32(base, prevout->script_pubkey, 0,
+                                        SIGHASH_ALL, sighash));
+    uint8_t *pk = NULL, *sk = NULL, *sig = NULL;
+    size_t pk_len = 0, sk_len = 0, sig_len = 0;
+    u_assert_true(dogecoin_dilithium2_keypair(&pk, &pk_len, &sk, &sk_len));
+    u_assert_true(dogecoin_mldsa44_phase1_sign(sk, sk_len, sighash,
+                                               sizeof(sighash), &sig, &sig_len));
+    uint8_t tag[4] = {'D', 'I', 'L', '2'};
+    dogecoin_tx* txc = NULL;
+    u_assert_true(dogecoin_pqc_carrier_v2_build_commit_tx(
+        base, prevout->script_pubkey, tag, 1, 100000000, &pub,
+        pk, pk_len, sig, sig_len, &txc));
+    u_assert_int_eq(dogecoin_tx_sign_input(txc, prevout->script_pubkey,
+                                           &key, 0, SIGHASH_ALL,
+                                           NULL, NULL, NULL), DOGECOIN_SIGN_OK);
+
+    size_t carrier_count = txc->vout->len - base->vout->len - 1;
+    uint256_t txc_hash;
+    dogecoin_tx_hash(txc, txc_hash);
+    dogecoin_tx* txr_template = dogecoin_tx_new();
+    for (size_t i = 0; i < carrier_count; ++i) {
+        dogecoin_tx_in* in = dogecoin_tx_in_new();
+        in->script_sig = cstr_new_sz(0);
+        memcpy(in->prevout.hash, txc_hash, sizeof(txc_hash));
+        in->prevout.n = (uint32_t)(base->vout->len + 1 + i);
+        u_assert_true(vector_add(txr_template->vin, in));
+    }
+    u_assert_true(dogecoin_tx_add_p2pkh_out(txr_template, 100000000, &pub));
+    dogecoin_tx* txr = NULL;
+    u_assert_true(dogecoin_pqc_carrier_v2_build_reveal_tx(
+        txc, txr_template, prevout->script_pubkey, tag, 1, &key,
+        pk, pk_len, sig, sig_len, &txr));
+
+    dogecoin_wallet* wallet = spv_test_wallet_new();
+    u_assert_true(wallet != NULL);
+    spv_test_wallet_add_tx(wallet, parent, 100);
+    spv_test_wallet_add_tx(wallet, txc, 101);
+    dogecoin_spv_client* client = dogecoin_spv_client_new(
+        &dogecoin_chainparams_main, false, true, false, false, 1, NULL);
+    u_assert_true(client != NULL);
+    u_assert_true(dogecoin_spv_test_pqc_v2_pair(client, wallet, txc, txr,
+                                                101, 2, 102, 3));
+    dogecoin_spv_client_free(client);
+
+    dogecoin_wallet* incomplete_wallet = spv_test_wallet_new();
+    client = dogecoin_spv_client_new(&dogecoin_chainparams_main,
+                                     false, true, false, false, 1, NULL);
+    u_assert_true(incomplete_wallet != NULL && client != NULL);
+    spv_test_wallet_add_tx(incomplete_wallet, txc, 101);
+    u_assert_true(!dogecoin_spv_test_pqc_v2_pair(client, incomplete_wallet,
+                                                 txc, txr, 101, 2, 102, 3));
+    dogecoin_spv_client_free(client);
+    dogecoin_wallet_free(incomplete_wallet);
+    dogecoin_wallet_free(wallet);
+    dogecoin_tx_free(txr);
+    dogecoin_tx_free(txr_template);
+    dogecoin_tx_free(txc);
+    dogecoin_tx_free(base);
+    dogecoin_tx_free(parent);
+    dogecoin_mem_zero(sk, sk_len);
+    dogecoin_free(sk);
+    dogecoin_free(pk);
+    dogecoin_free(sig);
+    dogecoin_privkey_cleanse(&key);
+}
+#endif
 
 /* The only way out of the runloop is sync_completed, so a runner that cannot
    reach a peer used to sit here until the CI job timeout killed it, ~90 minutes
@@ -845,6 +966,45 @@ void test_bip37_merkleblock_vector()
     dogecoin_spv_client_free(client);
     remove_all_hashes();
     remove_all_maps();
+}
+
+void test_spv_full_block_merkle_authentication()
+{
+    const char* tx_hex =
+        "01000000"
+        "01"
+        "1111111111111111111111111111111111111111111111111111111111111111"
+        "00000000"
+        "00"
+        "ffffffff"
+        "01"
+        "0100000000000000"
+        "00"
+        "00000000";
+    uint8_t raw[256];
+    size_t raw_len = 0;
+    utils_hex_to_bin((char*)tx_hex, raw, strlen(tx_hex), &raw_len);
+
+    dogecoin_tx* tx = dogecoin_tx_new();
+    size_t consumed = 0;
+    u_assert_true(tx && dogecoin_tx_deserialize(raw, raw_len, tx, &consumed));
+    u_assert_int_eq(consumed, raw_len);
+
+    uint256_t merkle_root;
+    dogecoin_tx_hash(tx, merkle_root);
+    u_assert_true(dogecoin_spv_block_transactions_match_header(
+        raw, raw_len, 1, merkle_root));
+
+    uint256_t wrong_root;
+    memcpy(wrong_root, merkle_root, sizeof(wrong_root));
+    wrong_root[0] ^= 1;
+    u_assert_true(!dogecoin_spv_block_transactions_match_header(
+        raw, raw_len, 1, wrong_root));
+
+    raw[raw_len] = 0;
+    u_assert_true(!dogecoin_spv_block_transactions_match_header(
+        raw, raw_len + 1, 1, merkle_root));
+    dogecoin_tx_free(tx);
 }
 
 /* A header write must append no matter where the shared read cursor sits.

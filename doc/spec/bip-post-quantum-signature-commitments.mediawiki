@@ -1,7 +1,7 @@
 <pre>
   BIP: ?
-  Layer: Consensus (soft fork)
-  Title: Post-Quantum Signature Commitments
+  Layer: Applications
+  Title: Post-Quantum Signature Commitments (Phase 1)
   Author: Ed Tubbs <ectubbs@gmail.com>
   Status: Draft
   Type: Standards Track
@@ -13,11 +13,10 @@
 
 ===Abstract===
 
-This document proposes a staged path for introducing post-quantum (PQ) signature support.
-In the initial stage, a PQ signature commitment is embedded in transaction outputs using a canonical OP_RETURN pattern to enable immediate interoperability and chain-level observability without a consensus change.
-In a later stage, this proposal is intended to migrate from OP_RETURN commitments to a dedicated reserved opcode path (for example via OP_SUCCESSx-based soft fork design), enabling native script-level validation semantics and stronger on-chain composability.
+This document specifies Phase 1 publication of post-quantum (PQ) signature commitments using canonical OP_RETURN outputs, without changing consensus rules.
+The Phase 2 consensus opcode is specified separately in [https://github.com/dogecoin/dips/pull/12 DIP proposal 12].
 
-The current implementation focus is Falcon-512, Dilithium2, and Raccoon-G-44 commitment publication and SPV-side commitment validation during block scan.
+The current implementation supports Falcon-512, ML-DSA-44, and Raccoon-G-44 commitment publication, version 2 carrier construction, and wallet-backed SPV reveal verification.
 This document is written in standard BIP format and can be adapted to a DIP process if/when a formal DIP track is preferred.
 
 ===Copyright===
@@ -37,20 +36,22 @@ A reserved-opcode follow-up provides a path toward first-class script integratio
 
 ===Rationale===
 
-The design is intentionally staged:
+The design is intentionally limited to Phase 1:
 
-* '''Phase 1 (Now):''' publish a 32-byte commitment (derived from PQ verification material) in canonical OP_RETURN form.
-* '''Phase 2 (Future):''' define and activate a dedicated script opcode path to validate PQ signatures in script execution, replacing commitment-only signaling.
+* publish a 32-byte commitment derived from PQ verification material in canonical OP_RETURN form;
+* optionally reveal the verification material in a version 2 sender-spendable carrier; and
+* verify the revealed signature in applications without changing consensus validity.
 
 This balances deployability and safety:
 
 * avoids immediate consensus risk;
-* enables ecosystem measurement and operational validation via tooling (including SPV scanning); and
-* creates a clean upgrade target for native script verification.
+* enables ecosystem measurement and operational validation via tooling, including wallet-backed SPV scanning.
 
 This direction is related to broader PQ discussions, including BIP 360, but is focused here on practical incremental deployment of signature commitments and an explicit migration path to opcode-based verification.
 
 ==Specification==
+
+'''Implementation status:''' libdogecoin provides version 2 script construction, parsing, CLI builders, and an SPV reveal verifier that obtains TX_C and its input-0 prevout script from the configured wallet. Existing version 1 carrier outputs are anyone-can-spend and MUST NOT be used to protect funds.
 
 ===Phase 1: OP_RETURN Commitment Encoding===
 
@@ -59,7 +60,7 @@ Current libdogecoin tagged variants are:
 
 <source>
 Falcon-512:  0x6a 0x24 0x464c4331 <32-byte-commitment>   ; "FLC1"
-Dilithium2:  0x6a 0x24 0x44494c32 <32-byte-commitment>   ; "DIL2"
+ML-DSA-44:   0x6a 0x24 0x44494c32 <32-byte-commitment>   ; "DIL2"
 Raccoon-G:   0x6a 0x24 0x52434734 <32-byte-commitment>   ; "RCG4"
 </source>
 
@@ -68,11 +69,12 @@ Where:
 * <code>0x6a</code> is OP_RETURN
 * <code>0x24</code> is push-36
 * <code>0x464c4331</code> is the Falcon identifier (<code>"FLC1"</code> in ASCII)
-* <code>0x44494c32</code> is the Dilithium2 identifier (<code>"DIL2"</code> in ASCII)
+* <code>0x44494c32</code> is the ML-DSA-44 identifier (<code>"DIL2"</code> in ASCII)
 * <code>0x52434734</code> is the Raccoon-G-44 identifier (<code>"RCG4"</code> in ASCII)
 * payload is exactly 4-byte tag + 32-byte commitment
 
 Non-canonical encodings are invalid for commitment interpretation under this proposal.
+A transaction MUST contain at most one PQ commitment output across all tags; more than one is invalid under this proposal.
 
 For implementation namespace clarity, libdogecoin defines identifier constants:
 
@@ -84,23 +86,43 @@ DOGECOIN_PQC_RACCOON_TAG = "RCG4"
 
 Current consensus-neutral Phase 1 interoperability in this proposal remains canonical tagged <code>OP_RETURN 0x24 <tag4> <32-byte-commitment></code>.
 
-Commitment derivation for Falcon-512 and Dilithium2 stage implementations is:
+Commitment derivation is:
 
 <source>
 commitment32 = SHA256(public_key_bytes || signature_bytes)
 </source>
 
-Phase 1 does '''not''' standardize a new on-chain wire format for full PQ public keys or signatures.
-Those artifacts remain off-chain verifier material; only the tagged 32-byte commitment is committed on-chain.
+The commitment is the raw SHA256 digest in natural byte order. Display and RPC representations MUST NOT reverse it.
+
+The following synthetic inputs test the derivation only; they are not valid keys or signatures:
+
+<source>
+public_key_bytes = 00010203
+signature_bytes  = 04050607
+commitment32     = 8a851ff82ee7048ad09ec3847f1ddf44944104d2cbd17ef4e3db22c6785a0d45
+</source>
+
+The full public key and signature may be supplied off-chain, or published in the optional carrier format below.
+
+The <code>FLC1</code> and <code>FLC1FULL</code> tags identify Falcon-512
+using the variable-length compressed detached-signature encoding implemented
+by liboqs <code>OQS_SIG_alg_falcon_512</code> (Falcon 20211101 with PQClean
+patches). The public key is 897 bytes; the detached signature consists of a
+<code>0x39</code> header, a 40-byte nonce, and the compressed signature vector,
+and is at most 752 bytes. This is not the fixed-length Falcon-padded encoding.
+
+The <code>DIL2</code> and <code>DIL2FULL</code> tags identify ML-DSA-44 (FIPS 204; liboqs <code>OQS_SIG_alg_ml_dsa_44</code>). Libdogecoin's legacy Dilithium2-named APIs use ML-DSA-44, not the older Dilithium2 scheme. Carrier header version <code>0x01</code> uses pure ML-DSA-44 with an empty context; version <code>0x02</code> MUST use pure ML-DSA-44 with the ASCII context string <code>dogecoin-pqc-commitment-v1</code> (without a terminating NUL). This context differs from the Phase 2 opcode context <code>dogecoin-checksigpq-v1</code>. An OP_RETURN commitment alone has no carrier version. Signatures using these contexts are not interchangeable.
+
+Earlier experimental version 2 signatures made with the opcode context do not satisfy this revision and must be regenerated. Version 1 empty-context verification is unchanged.
 
 ===Phase 1: Signature Payload (Transaction Binding)===
 
-To support transaction-level validation workflows, the PQ signature payload SHOULD be the transaction signature hash (<code>sighash32</code>) for the input being authorized, not an arbitrary application message.
+The PQ signature payload MUST be the transaction signature hash (<code>sighash32</code>) of TX_BASE for input 0, not an arbitrary application message.
 
 In practical terms, verifiers and signers should use:
 
 <source>
-message32 = dogecoin_tx_sighash32(tx, scriptPubKey, input_index, hash_type)
+message32 = dogecoin_tx_sighash32(TX_BASE, scriptPubKey, 0, hash_type)
 signature = PQ_SIGN(secret_key, message32)
 commitment32 = SHA256(public_key_bytes || signature_bytes)
 </source>
@@ -125,7 +147,7 @@ The commitment output remains canonical tagged OP_RETURN:
 
 <source>
 Falcon-512:  0x6a 0x24 0x464c4331 <32-byte-commitment>   ; "FLC1"
-Dilithium2:  0x6a 0x24 0x44494c32 <32-byte-commitment>   ; "DIL2"
+ML-DSA-44:   0x6a 0x24 0x44494c32 <32-byte-commitment>   ; "DIL2"
 Raccoon-G:   0x6a 0x24 0x52434734 <32-byte-commitment>   ; "RCG4"
 </source>
 
@@ -137,15 +159,18 @@ commitment32 = SHA256(public_key_bytes || signature_bytes)
 
 ====Phase 1: Transaction Binding====
 
-The PQ signature payload SHOULD be the per-input transaction signature hash:
+The PQ signature payload MUST be the transaction signature hash for input 0:
 
 <source>
-message32 = dogecoin_tx_sighash32(TX_BASE, scriptPubKey, input_index, hash_type)
+message32 = dogecoin_tx_sighash32(TX_BASE, scriptPubKey, 0, hash_type)
 signature = PQ_SIGN(secret_key, message32)
 commitment32 = SHA256(public_key_bytes || signature_bytes)
 </source>
 
-Where TX_BASE is the base transaction template used for signing, before the OP_RETURN commitment output and any P2SH carrier outputs are appended (to avoid circular dependency). In carrier mode, the carrier cost is deducted from the first output during TX_C construction; verifiers must reverse this adjustment when reconstructing TX_BASE from TX_C.
+TX_BASE is the transaction template before the commitment and carrier outputs are appended. Input 0 MUST be a P2PKH input authorized with SIGHASH_ALL without ANYONECANPAY; its previous output script and hash type are the P2PKH script and hash type used to authorize input 0 of TX_C. Carrier value is deducted from the TX_BASE output identified by the restore index. The index is zero-based in TX_BASE, MUST fit in one byte, and is recorded in every carrier header.
+TX_BASE MUST be fixed before the PQ signature is created, and every signer and verifier MUST reconstruct the same TX_BASE byte-for-byte. The restore index MUST identify an existing output in TX_BASE.
+
+In carrier mode TX_C MUST append the commitment output followed by all carrier outputs, with no other outputs after the commitment. TX_R MUST spend each of those carrier outputs exactly once. This suffix rule lets the verifier detect missing or extra carrier outputs without relying on a shared P2SH script.
 
 ====Phase 1: P2SH Carrier Outputs in TX_C====
 
@@ -155,59 +180,71 @@ TX_C creates one or more P2SH outputs that will later be spent to reveal the ful
 scriptPubKey = OP_HASH160 <HASH160(redeemScript_carrier)> OP_EQUAL
 </source>
 
-The carrier redeemScript is intentionally small and standard. It exists only to clean the stack and return true. This allows the reveal tx scriptSig to carry data as pure pushes while still satisfying clean-stack policy.
+The carrier redeemScript requires a signature from the sender and then cleans the stack. The reveal scriptSig contains only pushes.
+<code>senderPubKey33</code> is a compressed secp256k1 public key whose corresponding private key signs the TX_R carrier inputs. Libdogecoin's builder uses the key authorizing TX_C input 0 (its HASH160 matches that input's P2PKH prevout); the reveal verifier checks the carrier signatures but does not establish that relationship.
 
 Constraints that matter for standardness include:
 
 * The pushed redeemScript is limited in size (520 bytes) and must execute to a single true stack element (clean stack).
-* Individual pushed stack elements are limited (520 bytes), so PQ material must be chunked into <=520-byte pieces.
+* Individual data chunks are limited to 445 bytes so the complete scriptSig, including a maximum-size secp256k1 signature and redeemScript, is at most 1650 bytes.
 
-libdogecoin canonical carrier uses a fixed number of data pushes per input (three), giving about 1560 bytes of usable payload per carrier spend input (plus small headers).
+Each carrier input contains three chunk pushes, carrying at most 1335 payload bytes. At maximum sizes the push-only scriptSig is 1649 bytes.
 
 ====Phase 1: Reveal scriptSig format in TX_R====
 
-TX_R spends each carrier output and reveals PQ material in push-only scriptSig, followed by the 6-byte redeemScript:
+TX_R spends each carrier output and reveals PQ material in a push-only scriptSig:
 
 <source>
 scriptSig pushes (push-only):
-  <TAG8> <HDR8> <CHUNK0> <CHUNK1> <CHUNK2> <redeemScript_carrier>
+  <TAG8> <HDR8> <CHUNK0> <CHUNK1> <CHUNK2> <secp_sig_over_TX_R> <redeemScript_carrier>
 
 TAG8:
   "FLC1FULL" | "DIL2FULL" | "RCG4FULL"
 
 HDR8 (8 bytes):
-  [0] version = 0x01
+  [0] version = 0x02
   [1] part_index (0..part_total-1)
   [2] part_total
-  [3] reserved = 0x00
+  [3] restore_index (index in TX_BASE)
   [4..5] pk_len (big-endian uint16)
   [6..7] full_len (big-endian uint16)
 
 Payload:
   The concatenation FULL = pubkey_bytes || signature_bytes is split into parts.
-  Each part is carried in up to three <=520-byte CHUNK pushes.
+  Each part is carried in up to three <=445-byte CHUNK pushes.
   Empty chunks are encoded as OP_0 pushes.
 
 redeemScript_carrier:
-  OP_DROP repeated 5 times (TAG8,HDR8,CHUNK0,CHUNK1,CHUNK2), then OP_TRUE.
+  <senderPubKey33> OP_CHECKSIGVERIFY
+  OP_SHA256 <SHA256(CHUNK2)> OP_EQUALVERIFY
+  OP_SHA256 <SHA256(CHUNK1)> OP_EQUALVERIFY
+  OP_SHA256 <SHA256(CHUNK0)> OP_EQUALVERIFY
+  OP_SHA256 <SHA256(HDR8)> OP_EQUALVERIFY
+  OP_SHA256 <SHA256(TAG8)> OP_EQUALVERIFY
+  OP_TRUE
 </source>
 
-The 23-byte canonical carrier scriptPubKey (<code>OP_HASH160 <h160> OP_EQUAL</code>) is identical across all PQ algorithms and is also shared with any other carrier scheme that reuses the same fixed 5×OP_DROP + OP_TRUE redeem template (for example a ZK-carrier reveal). Disambiguation is performed exclusively by the leading 8-byte TAG8 push inside the reveal scriptSig (<code>FLC1FULL</code> / <code>DIL2FULL</code> / <code>RCG4FULL</code> here, and other prefixes for non-PQ carriers). Implementations MUST therefore:
+The sender's TX_R signatures MUST use SIGHASH_ALL without ANYONECANPAY to authorize all inputs and outputs.
 
-* select the carrier type from TAG8, not from the redeemScript or the P2SH spk;
-* treat any new TAG8 prefix as a distinct carrier and reject reuse of an existing prefix for a different payload schema;
-* refuse to interpret a reveal scriptSig whose TAG8 does not match a known carrier prefix.
+The payload MUST be split canonically, without padding. <code>part_total</code>
+MUST equal ceil(<code>full_len</code> / 1335). In part-index order, each chunk
+MUST contain the next 445 bytes of the payload, or all remaining bytes if fewer
+than 445 remain. Any remaining chunk slots MUST be empty. Thus every part
+except the last contains exactly 1335 bytes, and the total carried data is
+exactly <code>full_len</code> bytes. Verifiers MUST reject padding, other chunk
+splits, and extra or missing parts.
 
-Future carriers reusing this redeem template MUST register a distinct 8-byte TAG8 to avoid collision with the PQ prefixes defined above.
+The 211-byte redeemScript commits to every data push, including empty chunks, preventing a third party from changing reveal data while reusing the sender's signature. All parts MUST agree on TAG8, part_total, restore_index, pk_len and full_len, and each part index MUST occur exactly once. Each carrier input MUST spend a distinct TX_C output whose P2SH hash matches that input's redeemScript. The redeemScript is per part; implementations MUST NOT identify carrier outputs by a fixed P2SH script.
 
 ====Phase 1: Verification using on-chain data only====
 
 Given TX_R:
 
-# Parse each carrier spend input scriptSig, extract (TAG8,HDR8,CHUNKS), reconstruct FULL by ordering parts.
+# Parse each carrier input and validate its TX_C outpoint, redeemScript, canonical chunk split and part count. Reassemble exactly full_len bytes in part order.
 # Split FULL into pk and sig using pk_len.
 # Recompute commitment32 = SHA256(pk || sig) and match it against TX_C canonical tagged OP_RETURN.
-# Compute message32 = dogecoin_tx_sighash32(TX_BASE, ...) per this proposal and verify PQ signature over message32. TX_BASE is reconstructed from TX_C by removing the OP_RETURN commitment output and all P2SH carrier outputs, then restoring the total carrier value to the first output.
+# Reconstruct TX_BASE by removing the commitment output and all carrier outputs, then add their total value to the output at the recorded restore_index. Reject invalid indices and value overflow.
+# Compute the input 0 sighash with its P2PKH previous output script and TX_C hash type, then verify the PQ signature over that sighash.
 
 This yields a fully on-chain verifiable Phase 1 proof without SegWit, and without non-standard extra pushes in a P2PKH spending input.
 
@@ -228,19 +265,6 @@ The implementation model in this proposal is:
 
 This means PQC proof is bound to the base transaction template context, while on-chain publication is anchored in the final committed transaction.
 
-Current libdogecoin behavior is compatible with this model:
-
-* PQ sign APIs/CLI sign raw message bytes (<code>-x</code>), allowing callers to provide transaction sighash bytes directly.
-* Existing secp signing flow in <code>such -c sign</code> is implemented via <code>dogecoin_tx_sign_input(...)</code> (ECC-backed), which internally uses the transaction sighash for authorization.
-* PQC transaction-binding workflows should use <code>dogecoin_tx_sighash32(...)</code> to derive that same per-input transaction-digest context, then publish the PQ commitment in OP_RETURN.
-* SPV Phase 1 still validates canonical commitment encoding only; full signature verification remains an off-chain verifier responsibility.
-
-Raccoon-G-44 additionally supports BIP32-style HD derivation in the current implementation:
-
-* private-child derivation (<code>CKDpriv</code>-style) supports hardened and non-hardened index paths;
-* public-child derivation (<code>CKDpub</code>-style) supports non-hardened paths only; and
-* derivation paths require explicit chaincode input and deterministic index handling.
-
 Implementations MAY support additional PQ schemes in future revisions, but MUST preserve canonical on-chain encoding rules.
 
 ===Phase 1: SPV Validation Behavior===
@@ -248,98 +272,98 @@ Implementations MAY support additional PQ schemes in future revisions, but MUST 
 SPV implementations should:
 
 * parse transactions in scanned blocks;
-* detect canonical tagged Falcon, Dilithium2, and Raccoon-G commitment scripts;
+* detect canonical tagged Falcon, ML-DSA-44, and Raccoon-G commitment scripts;
 * treat only canonical encodings as valid commitments;
 * surface deterministic commitment logs/telemetry for downstream verification workflows; and
-* when carrier-mode P2SH data is present, perform on-chain commitment validation by extracting the PQC public key and signature from the TX_R scriptSig and recomputing <code>SHA256(pk || sig)</code> to match against the TX_C OP_RETURN commitment.
+* when carrier data is present, validate the commitment, carrier outpoints, and PQ signature before reporting a verified reveal.
 
 ====SPV Commitment Validation Sources====
 
 SPV commitment detection operates in two modes depending on how PQ material is published:
 
 # '''Commitment-only:''' The commitment is detected in the OP_RETURN output. No PQ verification material is available on-chain. Log entry includes <code>source=commitment_only</code>.
-# '''Cross-TX P2SH carrier (TX_C + TX_R):''' The commitment OP_RETURN is in TX_C, and the full PQ public key + signature are revealed in TX_R's carrier scriptSig spending the P2SH outputs. Supported for all three algorithms (Falcon-512 via <code>FLC1FULL</code>, Dilithium2 via <code>DIL2FULL</code>, Raccoon-G via <code>RCG4FULL</code>). The SPV scanner extracts pk and sig from the carrier-tagged scriptSig, recomputes <code>SHA256(pk || sig)</code>, and matches against buffered OP_RETURN commitments from the same block. Log entry includes <code>source=carrier_scriptsig matched_txc_txpos=... pk_len=... sig_len=... pk_prefix=... sig_prefix=...</code>.
+# '''Cross-TX P2SH carrier (TX_C + TX_R):''' TX_R spends TX_C's carrier outputs and reveals the public key and signature. A verifier matches the commitment and verifies the signature.
 
-In all validated cases, the log emits the algorithm label (e.g. <code>[falcon-commit]</code>), block height, transaction position, the 32-byte commitment hex, and the validation source.
+TX_R MUST appear after TX_C, either later in the same block or at most 144 blocks after the TX_C block. This window permits delayed confirmation while bounding the block history a scanner must retain. Implementations with smaller local caches may miss eligible reveals and MUST NOT report those misses as invalid proofs.
+
+Libdogecoin's scanner retains at most 16 pending commitments and evicts the
+oldest when the table is full. A burst of commitments can therefore cause a
+valid reveal to be missed even within the 144-block window; a missing match
+does not establish that the reveal is invalid.
 
 ====SPV Carrier Commitment Validation Algorithm====
 
 Given a TX_R with carrier-tagged scriptSig(s):
 
-# For each vin, attempt to parse its scriptSig using <code>dogecoin_pqc_carrier_parse_part_scriptsig()</code> to extract the 8-byte tag, part metadata (part_index, part_total, pk_len, full_len), and raw payload chunk.
-# Identify the PQC algorithm from the 8-byte tag: <code>FLC1FULL</code> (Falcon-512), <code>DIL2FULL</code> (Dilithium2), or <code>RCG4FULL</code> (Raccoon-G-44).
-# '''Multi-part reassembly:''' if <code>part_total > 1</code>, collect payload chunks from all matching carrier-tagged vins indexed by <code>part_index</code> (0 to part_total-1), then concatenate in order. Truncate the result to <code>full_len</code> bytes. For Falcon-512 (1 part), the single vin payload is used directly. For Dilithium2 (3 parts) and Raccoon-G-44 (24 parts), the reassembly is required.
+# Parse each carrier input's tag, header, and payload chunks.
+# Identify the PQC algorithm from the 8-byte tag: <code>FLC1FULL</code> (Falcon-512), <code>DIL2FULL</code> (ML-DSA-44), or <code>RCG4FULL</code> (Raccoon-G-44).
+# '''Multi-part reassembly:''' collect matching carrier-tagged inputs by <code>part_index</code> (0 to part_total-1), validate their TX_C outpoints and canonical chunk split, and concatenate exactly <code>full_len</code> bytes in order.
 # Split the reassembled payload FULL into public key (<code>pk_len</code> bytes) and signature (remaining bytes): <code>pk = FULL[0..pk_len)</code>, <code>sig = FULL[pk_len..full_len)</code>.
 # Recompute <code>commitment32 = SHA256(pk || sig)</code> using the algorithm-specific commit function.
-# Cross-validate: match the recomputed commitment against buffered OP_RETURN commitments from TX_C transactions in the same block. If matched, report <code>matched_txc_txpos</code> identifying the originating commitment transaction.
-# Log the validation result including pk_len, sig_len, and hex prefixes of pk and sig for diagnostic purposes.
+# Match the recomputed commitment to TX_C within the 144-block window and verify the PQ signature over the reconstructed TX_BASE sighash.
+# Report the verification result, distinguishing a commitment match from a verified reveal.
 
 ====Algorithm Carrier Sizes====
 
 {|
 ! Algorithm !! pk_len !! sig_len !! full_len !! part_total !! Carrier Tag
 |-
-| Falcon-512 || 897 || ~690 || ~1587 || 1 || <code>FLC1FULL</code>
+| Falcon-512 || 897 || variable || variable || 2 || <code>FLC1FULL</code>
 |-
-| Dilithium2 || 1312 || 2420 || 3732 || 3 || <code>DIL2FULL</code>
+| ML-DSA-44 || 1312 || 2420 || 3732 || 3 || <code>DIL2FULL</code>
 |-
-| Raccoon-G-44 || 16144 || 20768 || 36912 || 24 || <code>RCG4FULL</code>
+| Raccoon-G-44 || 16144 || 20768 || 36912 || 28 || <code>RCG4FULL</code>
 |}
 
-Each carrier vin scriptSig carries up to 3 chunks of ≤520 bytes (~1560 bytes of payload per part).
+Each carrier vin scriptSig carries up to 3 chunks of 445 bytes (1335 bytes of payload per part). Falcon signatures may use fewer parts if their actual length permits.
 
 ====Transaction Fee Guidance====
 
 For carrier mode transactions:
 
 * '''TX_C''' (commitment + carrier outputs): minimum relay fee is 100000 koinu (0.001 DOGE), matching Dogecoin's default <code>minrelaytxfee</code>.
-* '''TX_R''' (reveal, spending carrier outputs): minimum relay fee scales with transaction size. Since TX_R scriptSigs carry full PQ material, the fee must satisfy the per-KB minimum relay rate (100000 koinu/KB) and should include sufficient margin for miner inclusion. Examples: Falcon-512 TX_R (~1675 bytes, 1 carrier vin) needs ~2000000 koinu (0.02 DOGE); Dilithium2 TX_R (~5 KB, 3 carrier vins) needs ~10000000 koinu (0.1 DOGE); Raccoon-G-44 TX_R (~39 KB, 24 carrier vins) needs ~100000000 koinu (1.0 DOGE).
-* '''Carrier output value:''' each P2SH carrier output must be at least 100000000 koinu (1 DOGE). Values at or above 1 DOGE per output ensure the carrier UTXO set is accepted by relay nodes and provide sufficient funding for the TX_R fee when spent.
-
-===Phase 2: Reserved Opcode Upgrade Path===
-
-This proposal reserves a follow-up soft-fork design track to migrate from OP_RETURN signaling to native script validation semantics using a reserved opcode approach.
-The Phase 2 document is expected to define:
-
-* exact opcode assignment path;
-* script format for PQ verification data;
-* script evaluation and failure semantics; and
-* activation/deployment process.
+* '''TX_R''' (reveal, spending carrier outputs): relay fees scale with transaction size and depend on node policy.
+* '''Carrier output value:''' choose values that satisfy applicable dust and relay policy and provide sufficient funding for the TX_R fee. Relay acceptance is policy-dependent.
 
 ===Signature Transition Model (secp256k1 -> PQC)===
 
 This proposal is intentionally transitional:
 
-* '''Current implementation state (Phase 1):''' transactions remain spend-authorized by existing secp256k1 script rules; PQC signatures are published/committed as parallel evidence.
-* '''Target state (Phase 2):''' script execution validates PQC signatures directly (via reserved-opcode soft-fork path), allowing migration away from secp256k1-only authorization.
+* transactions remain spend-authorized by existing secp256k1 script rules; PQ signatures are published as parallel evidence;
+* verifiers may check the PQ signature against the reconstructed TX_BASE sighash when full material is revealed.
 
-In Phase 1, PQC commitments should be treated as an interoperability and migration bridge:
+In Phase 1, commitments should be treated as an interoperability and migration bridge:
 
 # Build transaction and derive per-input <code>sighash32</code>.
-# Sign <code>sighash32</code> with Falcon-512 or Dilithium2.
+# Sign <code>sighash32</code> with a supported PQ algorithm.
 # Publish <code>SHA256(pubkey || signature)</code> in canonical tagged OP_RETURN.
 # Publish full PQ verification material on-chain via the P2SH carrier (TX_C + TX_R).
 
-This mirrors current implementation behavior:
-
-* <code>such</code> exposes PQ sign/verify/commit commands and commitment-output append commands.
-* Raccoon-G tooling includes HD child derivation commands for private (hardened/non-hardened) and public (non-hardened) paths.
-* PQ sign/verify command payload (<code>-x</code>) accepts transaction sighash bytes.
-* SPV commitment detection validates canonical encoding and emits deterministic commitment logs.
-
-Until Phase 2 activation, secp256k1 consensus checks remain authoritative for spend validity; PQC signature checks are verifier-side and policy/audit driven.
+PQC signature checks are verifier-side and do not affect consensus spend validity.
 
 ==Backwards Compatibility==
 
 Phase 1 is backward-compatible because OP_RETURN outputs are already standard and spendability semantics are unchanged.
 Legacy nodes continue to relay and index transactions as usual.
 
-Phase 2 is expected to be a consensus soft fork and must be specified with full backwards-compatibility and activation analysis in a successor BIP.
-
 ==Security Considerations==
 
 Phase 1 commitments provide publication and detectability, not script-level PQ enforcement.
 Users must not interpret commitment publication alone as equivalent to consensus-enforced PQ signature validity.
+
+A verified reveal proves that the holder of the public key in the reveal produced a valid signature over the sighash of TX_BASE for the named input and hash type. It does not establish any relationship between that public key and the secp256k1 key that authorizes the spend. Binding the post-quantum key to spend authority is deferred to the Phase 2 consensus opcode.
+
+The signature covers TX_BASE, not the final TX_C or TX_R bytes. In particular,
+TX_BASE reconstruction restores carrier values into the recorded output, so
+the signature alone does not bind the carrier outputs or reveal destination.
+Applications MUST NOT treat a verified reveal as post-quantum authorization of
+the final transaction.
+
+Raccoon-G-44 is an experimental research prototype. The in-tree ports have not
+been independently audited and MUST NOT be used with production keys or funds.
+See the implementation's security and release warnings.
+
+The legacy version 1 carrier redeemScript is anyone-can-spend and MUST NOT be used to protect funds. Version 2 requires a coordinated wire-format implementation before use.
 
 Canonical encoding requirements are mandatory to avoid ambiguous parsing and commitment spoofing via non-standard script shapes.
 
@@ -347,37 +371,93 @@ For transaction-binding assurance, validators should verify that revealed PQ sig
 
 ==Reference Implementation==
 
-Current reference behavior exists in libdogecoin components that:
+The legacy carrier commands implement version 1, whose outputs are anyone-can-spend; do not use them to protect funds. The version 2 CLI builders construct the sender-spendable format specified above. Tooling details here are informative, not wire-format requirements. The library includes components that:
 
 * sign raw transaction inputs using existing <code>dogecoin_tx_sign_input(...)</code> secp/ECC authorization flow;
 * derive matching PQC signing messages with <code>dogecoin_tx_sighash32(...)</code>;
-* generate/verify Falcon-512, Dilithium2, and Raccoon-G-44 signatures over caller-provided message bytes;
+* generate/verify Falcon-512, ML-DSA-44, and Raccoon-G-44 signatures over caller-provided message bytes;
 * derive commitments from PQ verification material (<code>SHA256(pubkey || signature)</code>);
 * append/extract canonical tagged commitments in transaction OP_RETURN outputs; and
 * detect canonical commitments during SPV block scanning and emit deterministic commitment logs;
 * perform on-chain PQC commitment validation by extracting public key and signature from carrier scriptSig and recomputing SHA256(pk || sig); and
 * log PQC verification material details (pk_len, sig_len, pk/sig hex prefixes) for diagnostic and audit workflows.
 
-Current CLI wiring reflects this implementation model:
+The legacy CLI exposes:
 
 * <code>such -c tx_sighash32</code> derives transaction-bound digest bytes for a selected input;
 * <code>such -c pqc_carrier_redeemscript</code>, <code>pqc_carrier_scriptpubkey</code>, <code>pqc_carrier_mkpart</code>, and <code>pqc_carrier_parsepart</code> are the canonical commands to build and inspect P2SH carrier payloads;
-* <code>such -c falcon_sign</code> / <code>dilithium2_sign</code> / <code>raccoong_sign</code> accept message bytes via <code>-x</code> (including tx_sighash32 hex);
+* <code>such -c falcon_sign</code> / <code>raccoong_sign</code> accept message bytes via <code>-x</code> (including tx_sighash32 hex);
+* <code>such -c mldsa44_sign</code> / <code>mldsa44_verify</code> use pure ML-DSA-44 with the <code>dogecoin-pqc-commitment-v1</code> context required by this Phase 1 proposal. The legacy <code>dilithium2_sign</code> / <code>dilithium2_verify</code> commands use contextless signatures and are not valid for this format;
 * <code>such -c falcon_commit</code> / <code>dilithium2_commit</code> / <code>raccoong_commit</code> derive commitment32 from public key + signature;
 * <code>such -c falcon_add_commit_tx</code> / <code>dilithium2_add_commit_tx</code> / <code>raccoong_add_commit_tx</code> attach canonical tagged commitments to raw tx outputs;
 * <code>such -c falcon_add_commit_and_carrier_tx</code> / <code>dilithium2_add_commit_and_carrier_tx</code> / <code>raccoong_add_commit_and_carrier_tx</code> attach both the OP_RETURN commitment and P2SH carrier outputs in a single operation; and
+* <code>such -c falcon_v2_build_commit_tx</code> / <code>mldsa44_v2_build_commit_tx</code> / <code>raccoong_v2_build_commit_tx</code> build TX_C, while the corresponding <code>_v2_build_reveal_tx</code> commands build TX_R; these require wallet-authenticated previous-output data for SPV verification; and
 * <code>such -c raccoong_hd_derive</code> / <code>raccoong_hd_derive_pub</code> expose HD derivation behavior used for wallet path modeling.
 
-Current end-to-end script behavior is aligned across mainnet and testnet flows:
+Raccoon-G HD derivation is implementation-specific and outside this Phase 1 wire format. The experimental implementation supports hardened and non-hardened private derivation, plus matching non-hardened public derivation for watch-only paths; chaincode-returning variants support continued derivation. As in BIP32, disclosure of a non-hardened child secret together with the parent public key and parent chaincode permits recovery of the parent secret, so applications should use hardened boundaries when this tradeoff is unacceptable.
 
-* commitment-only mode (<code>CARRIER_ENABLED=0</code>): publishes OP_RETURN commitment only, no P2SH carrier outputs;
-* carrier mode (<code>CARRIER_ENABLED=1</code>): publishes OP_RETURN commitment and creates P2SH carrier outputs in TX_C, then reveals full PQ verification material in TX_R spending the carrier outputs;
-* SPV scanning validates on-chain PQC commitments using carrier scriptSig data, logs pk_len/sig_len/prefix details; and
-* all transaction change outputs are sent back to the same funded address to enable chained testing.
+==Appendix: Version 2 mainnet examples==
 
-==Mainnet Examples==
+The following Phase 1 carrier format version 2 transactions were confirmed on mainnet on 2026-12-09. Version 2 refers to the carrier format, not Phase 2 consensus. Each reveal spends all of its commitment transaction's carrier outputs. The libdogecoin SPV verifier used wallet-authenticated TX_C and input-0 previous-output data to reconstruct TX_BASE and verify the reveal signature and carrier linkage. These checks do not bind the PQ key to spend authority.
 
-The following examples are from confirmed mainnet transactions demonstrating Phase 1 PQC commitment publication and SPV validation.
+The cascade used a preparatory self-payment
+<code>344406505a656016fa6b07cfa4c8336384a2a9587b55ca8691dce303ba78a427</code>
+at height 6491773 so the scanner's wallet could supply the first TX_C input's
+previous output. Each TX_C has a 0.01 DOGE output at vout 0, change at vout 1,
+the tagged commitment at vout 2, and 0.25 DOGE per carrier output thereafter.
+Each TX_R returns the carrier value remaining after its fee to the sender.
+
+===Falcon-512===
+
+* TX_C: [https://chain.so/tx/DOGE/9b9eb8d259db6086bc625dbd59b328a0c599ba63ff4e7c460ebfd0eb5c6c84a3 9b9eb8d259db6086bc625dbd59b328a0c599ba63ff4e7c460ebfd0eb5c6c84a3], block 6491774.
+* TX_R: [https://chain.so/tx/DOGE/ce4b64cf60a1cfa549acc24512bb68393f6b9ced86053e43ac578ef4eb46bfd1 ce4b64cf60a1cfa549acc24512bb68393f6b9ced86053e43ac578ef4eb46bfd1], block 6491775.
+* Commitment: <code>d40aeac498339264a8909cac07fde6f2cbfd8b7a78bbbf8c04cfd1a3cec91dcc</code>; 2 carrier parts; restore index 1.
+* TX_BASE sighash: <code>3be44e38ea13cf1943360bb22579f947822eaaef37db96d27eccc92ddc6064fe</code>.
+* TX_C: OP_RETURN <code>6a24 464c4331 d40aeac498339264a8909cac07fde6f2cbfd8b7a78bbbf8c04cfd1a3cec91dcc</code>; carrier outputs vout 3–4; size 337 bytes; fee 0.2 DOGE.
+* TX_R: 897-byte public key, 656-byte signature; size 2304 bytes; fee 0.4 DOGE; output 0.1 DOGE. Largest carrier scriptSig: 1648 bytes.
+
+<source>
+DEBUG: [falcon-commit] Pending at height=6491774 txpos=13 commit=d40aeac498339264a8909cac07fde6f2cbfd8b7a78bbbf8c04cfd1a3cec91dcc source=op_return
+DEBUG: [falcon-v2] Reveal signature and carrier verification PASSED at height=6491775 txpos=15 txc=9b9eb8d259db6086bc625dbd59b328a0c599ba63ff4e7c460ebfd0eb5c6c84a3 txr=ce4b64cf60a1cfa549acc24512bb68393f6b9ced86053e43ac578ef4eb46bfd1 commit=d40aeac498339264a8909cac07fde6f2cbfd8b7a78bbbf8c04cfd1a3cec91dcc
+</source>
+
+===ML-DSA-44===
+
+* TX_C: [https://chain.so/tx/DOGE/c885a52248c3dc30a634c026ae6be7d85df34f2fa2655ee001a4765cac348966 c885a52248c3dc30a634c026ae6be7d85df34f2fa2655ee001a4765cac348966], block 6491788.
+* TX_R: [https://chain.so/tx/DOGE/3a8aae4c79dc8569777b917a5866c3f7a0aa0d9e2fde01ae05a62ac9bf87367c 3a8aae4c79dc8569777b917a5866c3f7a0aa0d9e2fde01ae05a62ac9bf87367c], block 6491789.
+* Commitment: <code>6cad5c7fd8fe684252b389196e32ee9bcf297fee4e0cdf6ef3a522de89504183</code>; 3 carrier parts; restore index 1.
+* TX_BASE sighash: <code>50c1a4273dc8e82606eb08ee7cb2c17ad1f98036fb8de48ad9887c876aee83ed</code>.
+* TX_C: OP_RETURN <code>6a24 44494c32 6cad5c7fd8fe684252b389196e32ee9bcf297fee4e0cdf6ef3a522de89504183</code>; carrier outputs vout 3–5; size 369 bytes; fee 0.2 DOGE.
+* TX_R: 1312-byte public key, 2420-byte signature; size 4842 bytes; fee 0.6 DOGE; output 0.15 DOGE. Largest carrier scriptSig: 1648 bytes.
+
+<source>
+DEBUG: [dilithium-commit] Pending at height=6491788 txpos=32 commit=6cad5c7fd8fe684252b389196e32ee9bcf297fee4e0cdf6ef3a522de89504183 source=op_return
+DEBUG: [mldsa44-v2] Reveal signature and carrier verification PASSED at height=6491789 txpos=37 txc=c885a52248c3dc30a634c026ae6be7d85df34f2fa2655ee001a4765cac348966 txr=3a8aae4c79dc8569777b917a5866c3f7a0aa0d9e2fde01ae05a62ac9bf87367c commit=6cad5c7fd8fe684252b389196e32ee9bcf297fee4e0cdf6ef3a522de89504183
+</source>
+
+===Raccoon-G-44 (experimental)===
+
+* TX_C: [https://chain.so/tx/DOGE/c651e74aa858bb6f3ad7eea57ef3c11f20105c81af0f56845f21d2968c40d420 c651e74aa858bb6f3ad7eea57ef3c11f20105c81af0f56845f21d2968c40d420], block 6491790, transaction position 20.
+* TX_R: [https://chain.so/tx/DOGE/2faedcfed343d166a9f1b1a935c102be19ec5b0cba395c305188d12bb9be57e4 2faedcfed343d166a9f1b1a935c102be19ec5b0cba395c305188d12bb9be57e4], block 6491790, transaction position 21.
+* Commitment: <code>e0ba9f12decf679ba9884b12814e60a109f68e0e87c1f54d2dbc24b4835248c0</code>; 28 carrier parts; restore index 1.
+* TX_BASE sighash: <code>dff0efa5c1349f9c2aa67f34b36131e7bf6f65db0cdc65787e0c4cb03227fac9</code>.
+* TX_C: OP_RETURN <code>6a24 52434734 e0ba9f12decf679ba9884b12814e60a109f68e0e87c1f54d2dbc24b4835248c0</code>; carrier outputs vout 3–30; size 1169 bytes; fee 0.2 DOGE.
+* TX_R: 16144-byte public key, 20768-byte signature; size 46909 bytes; fee 5.6 DOGE; output 1.4 DOGE. Largest carrier scriptSig: 1648 bytes.
+
+<source>
+DEBUG: [raccoong-commit] Pending at height=6491790 txpos=20 commit=e0ba9f12decf679ba9884b12814e60a109f68e0e87c1f54d2dbc24b4835248c0 source=op_return
+DEBUG: [raccoong-v2] Reveal signature and carrier verification PASSED at height=6491790 txpos=21 txc=c651e74aa858bb6f3ad7eea57ef3c11f20105c81af0f56845f21d2968c40d420 txr=2faedcfed343d166a9f1b1a935c102be19ec5b0cba395c305188d12bb9be57e4 commit=e0ba9f12decf679ba9884b12814e60a109f68e0e87c1f54d2dbc24b4835248c0
+</source>
+
+The excerpts above are from the original SPV scans. Local builder checks also
+rejected a modified PQ signature for each algorithm and a contextless
+verification attempt for the ML-DSA-44 signature; those negative checks were
+not on-chain transactions. The original <code>such</code> console output was
+not retained.
+
+==Appendix: Historical mainnet examples==
+
+These historical transactions use the unsafe version 1 carrier, not the revised version 2 format. Their logs are historical observations, not evidence that a version 2 proof has been verified.
 
 ===Falcon-512 Carrier Mode (TX_C + TX_R)===
 
@@ -401,16 +481,16 @@ TX_R txid:   a65bbc366c3c670a8b5c57a205db818365e8b9cb955683eec2f171f6d4c52ff5
 Block:       6173895 (mainnet, confirmed 2026-04-20)
 </source>
 
-SPV validation log showing commitment detection and Phase 2 PQC signature verification:
+Historical SPV log showing commitment detection and verifier-side PQC signature verification:
 
 <source>
 [falcon-commit] Pending at height=6173895 txpos=42 commit=e780b663d19966bc8f4ca355fb61bdf7d6b66885e8a75a212bd368a6fb0dcac2 source=op_return
 [falcon-commit] Valid at height=6173895 txpos=50 commit=e780b663d19966bc8f4ca355fb61bdf7d6b66885e8a75a212bd368a6fb0dcac2 carrier_vin=0 source=carrier_scriptsig matched_txc_txpos=42 pk_len=897 sig_len=655 pk_prefix=0978c210806a874a28557a233283faba sig_prefix=39cd6f5e4151d353a21d07702c2526ff txr_txid=a65bbc366c3c670a8b5c57a205db818365e8b9cb955683eec2f171f6d4c52ff5
-[falcon-commit] PQC signature verification PASSED at height=6173895 txpos=50 sighash=b13fc8828d8855d6c7870a68d98611d73ba93846a188bf6a764c5cbbf5673c32
+[falcon-commit] PQC reveal signature verification PASSED at height=6173895 txpos=50 sighash=b13fc8828d8855d6c7870a68d98611d73ba93846a188bf6a764c5cbbf5673c32
 [falcon-commit] Reveal validated: TX_R=a65bbc366c3c670a8b5c57a205db818365e8b9cb955683eec2f171f6d4c52ff5 commit=e780b663d19966bc8f4ca355fb61bdf7d6b66885e8a75a212bd368a6fb0dcac2 pk_len=897 sig_len=655 height=6173895
 </source>
 
-===Dilithium2 Carrier Mode (TX_C + TX_R)===
+===ML-DSA-44 Carrier Mode (TX_C + TX_R)===
 
 Commitment transaction (TX_C) with OP_RETURN commitment and P2SH carrier outputs (cascade run 2026-04-20):
 
@@ -432,12 +512,12 @@ TX_R txid:   7e36376ad9124a89788557f556b4138e2a0ad110158e0284461a345e83ad5eaa
 Block:       6173902 (mainnet, confirmed 2026-04-20)
 </source>
 
-SPV validation log showing commitment detection and Phase 2 PQC signature verification:
+Historical SPV log showing commitment detection and verifier-side PQC signature verification:
 
 <source>
 [dilithium-commit] Pending at height=6173897 txpos=16 commit=f8dda582556e73e4abd62f6f69354faebed920100bec13944516ffea226c99ca source=op_return
 [dilithium-commit] Valid at height=6173902 txpos=11 commit=f8dda582556e73e4abd62f6f69354faebed920100bec13944516ffea226c99ca carrier_vin=0 source=carrier_scriptsig matched_txc_txpos=16 pk_len=1312 sig_len=2420 pk_prefix=e3fbad9d3c6daac8b9d2fabe0392ae5f sig_prefix=a3a936b6aebb20ce42aa73f13c9349a4 txr_txid=7e36376ad9124a89788557f556b4138e2a0ad110158e0284461a345e83ad5eaa
-[dilithium-commit] PQC signature verification PASSED at height=6173902 txpos=11 sighash=247b35092bd91541a6dee7b7b7ea89ab4ec153eaca26a2624ab411f01b42e99a
+[dilithium-commit] PQC reveal signature verification PASSED at height=6173902 txpos=11 sighash=247b35092bd91541a6dee7b7b7ea89ab4ec153eaca26a2624ab411f01b42e99a
 [dilithium-commit] Reveal validated: TX_R=7e36376ad9124a89788557f556b4138e2a0ad110158e0284461a345e83ad5eaa commit=f8dda582556e73e4abd62f6f69354faebed920100bec13944516ffea226c99ca pk_len=1312 sig_len=2420 height=6173902
 </source>
 
@@ -446,9 +526,7 @@ SPV validation log showing commitment detection and Phase 2 PQC signature verifi
 The Raccoon-G-44 mainnet TX_C+TX_R carrier walkthrough is produced by the
 in-tree Raccoon-G-44 backend (<code>--enable-raccoon-g</code>, byte-exact
 against the upstream <code>p-11/lattice-hd-wallets</code> reference; see
-<code>src/raccoon_g/README.md</code>). The contrib runner is
-<code>contrib/mainnet_raccoong_test.sh</code> (also driven end-to-end by
-<code>contrib/mainnet_pq_cascade_test.sh</code>).
+<code>src/raccoon_g/README.md</code>).
 
 Commitment transaction (TX_C) with OP_RETURN <code>RCG4</code> tag and 24
 P2SH <code>RCG4FULL</code> carrier outputs:
@@ -477,12 +555,12 @@ sighash32:   dcd0bb61c52a78c124c2222d9a67f2d71d2b5e8d19a9725b53419f7c0df26424
 
 SPV validation log produced by <code>spvnode</code> (built with
 <code>--enable-raccoon-g</code>) showing OP_RETURN commitment detection,
-cross-TX carrier match, and Phase 2 PQC signature verification:
+cross-TX carrier match, and verifier-side PQC signature verification:
 
 <source>
 [raccoong-commit] Pending at height=6201551 txpos=7 commit=ac10a26b7685b020b2dd1f1e4654ab4d8f055bc354ee147bca12dfe44186d084 source=op_return
 [raccoong-commit] Valid at height=6201557 txpos=40 commit=ac10a26b7685b020b2dd1f1e4654ab4d8f055bc354ee147bca12dfe44186d084 carrier_vin=0 source=carrier_scriptsig matched_txc_txpos=7 pk_len=16144 sig_len=20768 pk_prefix=ed329ae5ce2303a242c010158a95dcca sig_prefix=68f337202bd1adc1c50e1599445b8f17 txr_txid=c7f00cd24b1049948ec94e96d999fb6cf995519abb2a66eebe7e8933dd092b8b
-[raccoong-commit] PQC signature verification PASSED at height=6201557 txpos=40 sighash=dcd0bb61c52a78c124c2222d9a67f2d71d2b5e8d19a9725b53419f7c0df26424
+[raccoong-commit] PQC reveal signature verification PASSED at height=6201557 txpos=40 sighash=dcd0bb61c52a78c124c2222d9a67f2d71d2b5e8d19a9725b53419f7c0df26424
 [raccoong-commit] Reveal validated: TX_R=c7f00cd24b1049948ec94e96d999fb6cf995519abb2a66eebe7e8933dd092b8b commit=ac10a26b7685b020b2dd1f1e4654ab4d8f055bc354ee147bca12dfe44186d084 pk_len=16144 sig_len=20768 height=6201557
 </source>
 
@@ -506,15 +584,11 @@ signatures, BUFF binding (tr/mu), and commitments that are bit-exact
 compatible with the upstream reference implementation, and that SPV
 validation matches reference-implementation acceptance.
 
-The wire-format and SPV-side validation rules for Raccoon-G-44 are unchanged
-from the rest of this draft: the OP_RETURN tag is <code>"RCG4"</code>, the
-carrier tag is <code>"RCG4FULL"</code>, <code>pk_len = 16144</code>,
-<code>sig_len = 20768</code>, the carrier split is 24 parts, and the
-commitment is <code>SHA256(pk || sig)</code>.
+This historical version 1 example uses 24 parts; version 2 requires 28 parts.
 
 ===SPV Commitment Validation Summary===
 
-The SPV scanner detected and validated the following PQC commitments during mainnet block scan (Falcon/Dilithium2 cascade run 2026-04-20, Raccoon-G-44 run 2026-05-11):
+The SPV scanner detected and validated the following PQC commitments during mainnet block scan (Falcon/ML-DSA-44 cascade run 2026-04-20, Raccoon-G-44 run 2026-05-11). Historical log labels use the name Dilithium2:
 
 <source>
 Height   TxPos  Algorithm     Source              Commitment (first 16 hex)        Details
@@ -531,13 +605,11 @@ Height   TxPos  Algorithm     Source              Commitment (first 16 hex)     
 6201557  40     Raccoon-G-44  carrier_scriptsig   ac10a26b7685b020...              (pk_len=16144, sig_len=20768, PASSED; upstream Python reference verify(vk,mu,sig)=PASS)
 </source>
 
-Note: Validated carrier_scriptsig entries demonstrate the two-transaction carrier pattern (TX_C + TX_R) with full Phase 2 PQC signature verification PASSED for Falcon-512, Dilithium2, and Raccoon-G-44. The Raccoon-G-44 entry was additionally cross-validated against the upstream <code>p-11/lattice-hd-wallets</code> Python reference implementation at pinned commit <code>461a5ed9b6d57e3bf8c381be3bb79325ab21d906</code>.
+Note: These historical logs report verifier-side signature checks, not Phase 2 consensus enforcement. The log label for a successful reveal is “PQC reveal signature verification PASSED.” The Raccoon-G-44 entry was additionally checked against the pinned upstream Python reference.
 
 ==Deployment==
 
-Phase 1 can be deployed immediately in wallets, tooling, and SPV infrastructure without consensus change.
-
-Phase 2 requires a separate consensus-track proposal and activation plan.
+Phase 1 requires no consensus change. The revised carrier format and verification rules require implementation and interoperability testing before deployment.
 
 ==Acknowledgements==
 

@@ -119,15 +119,9 @@ dogecoin_bool thrc_verify(const uint8_t* pk, size_t pk_len,
  * leak parent-secret material across concurrent calls on different
  * (parent_sk, parent_pk) pairs.
  *
- * However, these routines internally invoke `raccoong_keygen_t_with_aseed`
- * (and, for verification paths, the keygen / sign primitives in this
- * translation unit) which still use file-scope `static polyr` scratch for
- * lattice keygen and signing state. As a result the guarantee above only
- * holds provided no other thread is concurrently calling any other thrc
- * primitive (HD derive, keygen, sign, or verify) in this process. Callers
- * that may run thrc primitives from multiple threads MUST serialize all
- * such calls with an external lock; the same applies to any shared output
- * buffer.
+ * The keygen and signing polynomial scratch is also per-call. Callers must
+ * still synchronize shared output buffers; thread safety and secret lifetime
+ * require independent review.
  */
 dogecoin_bool thrc_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len,
                                   const uint8_t* parent_pk, size_t parent_pk_len,
@@ -136,9 +130,25 @@ dogecoin_bool thrc_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len
                                   uint8_t* child_sk_out, size_t child_sk_len,
                                   uint8_t* child_pk_out, size_t child_pk_len);
 
+dogecoin_bool thrc_hd_derive_priv_with_chaincode(
+                                  const uint8_t* parent_sk, size_t parent_sk_len,
+                                  const uint8_t* parent_pk, size_t parent_pk_len,
+                                  const uint8_t chaincode[32],
+                                  uint32_t index, dogecoin_bool hardened,
+                                  uint8_t child_chaincode_out[32],
+                                  uint8_t* child_sk_out, size_t child_sk_len,
+                                  uint8_t* child_pk_out, size_t child_pk_len);
+
 dogecoin_bool thrc_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
                                  const uint8_t chaincode[32],
                                  uint32_t index,
+                                 uint8_t* child_pk_out, size_t child_pk_len);
+
+dogecoin_bool thrc_hd_derive_pub_with_chaincode(
+                                 const uint8_t* parent_pk, size_t parent_pk_len,
+                                 const uint8_t chaincode[32],
+                                 uint32_t index,
+                                 uint8_t child_chaincode_out[32],
                                  uint8_t* child_pk_out, size_t child_pk_len);
 
 /*

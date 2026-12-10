@@ -45,6 +45,7 @@
 #include <string.h>
 
 #include <dogecoin/ctaes.h>
+#include <dogecoin/mem.h>
 #include <dogecoin/sha2.h>
 
 #define HKDF_HASH_LEN 32u
@@ -106,6 +107,7 @@ dogecoin_bool raccoong_hkdf_sha256(uint8_t* out, size_t out_len,
         }
         hmac_sha256_write(&hctx, &counter, 1);
         hmac_sha256_finalize(&hctx, t_block);
+        dogecoin_mem_zero(&hctx, sizeof(hctx));
         t_block_len = HKDF_HASH_LEN;
 
         size_t take = out_len - produced;
@@ -115,14 +117,14 @@ dogecoin_bool raccoong_hkdf_sha256(uint8_t* out, size_t out_len,
 
         // HKDF-Expand bound: counter <= ceil(L / HashLen) <= 255.
         if (counter == 255 && produced < out_len) {
-            memset(prk, 0, sizeof(prk));
-            memset(t_block, 0, sizeof(t_block));
+            dogecoin_mem_zero(prk, sizeof(prk));
+            dogecoin_mem_zero(t_block, sizeof(t_block));
             return false;
         }
     }
 
-    memset(prk, 0, sizeof(prk));
-    memset(t_block, 0, sizeof(t_block));
+    dogecoin_mem_zero(prk, sizeof(prk));
+    dogecoin_mem_zero(t_block, sizeof(t_block));
     return true;
 }
 
@@ -166,8 +168,8 @@ static void drbg_get_bytes(uint8_t key[32], uint8_t ctr[16],
         memcpy(out + written, block, take);
         written += take;
     }
-    memset(block, 0, sizeof(block));
-    memset(&aes, 0, sizeof(aes));
+    dogecoin_mem_zero(block, sizeof(block));
+    dogecoin_mem_zero(&aes, sizeof(aes));
 }
 
 /**
@@ -192,7 +194,7 @@ void raccoong_nist_kat_drbg_init(raccoong_nist_kat_drbg* ctx,
     for (size_t i = 0; i < sizeof(update); ++i) update[i] ^= seed[i];
     memcpy(ctx->key, update, 32);
     memcpy(ctx->ctr, update + 32, 16);
-    memset(update, 0, sizeof(update));
+    dogecoin_mem_zero(update, sizeof(update));
 }
 
 /**
@@ -217,5 +219,5 @@ void raccoong_nist_kat_drbg_random_bytes(raccoong_nist_kat_drbg* ctx,
     drbg_get_bytes(ctx->key, ctx->ctr, update, sizeof(update));
     memcpy(ctx->key, update, 32);
     memcpy(ctx->ctr, update + 32, 16);
-    memset(update, 0, sizeof(update));
+    dogecoin_mem_zero(update, sizeof(update));
 }

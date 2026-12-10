@@ -40,6 +40,7 @@
 #include <string.h>
 
 #include <dogecoin/mem.h>
+#include <dogecoin/ecc.h>
 #include <dogecoin/pqc_carrier.h>
 #include <dogecoin/rmd160.h>
 #include <dogecoin/script.h>
@@ -177,6 +178,515 @@ static void hash160(const uint8_t* data, size_t len, uint8_t out20[20])
     uint8_t h32[32];
     sha256_raw(data, len, h32);
     rmd160(h32, sizeof(h32), out20);
+}
+
+static dogecoin_bool v2_part_valid(const dogecoin_pqc_carrier_v2_part* p)
+{
+    if (!p || (memcmp(p->tag, "FLC1FULL", 8) &&
+               memcmp(p->tag, "DIL2FULL", 8) &&
+               memcmp(p->tag, "RCG4FULL", 8)) ||
+        !p->part_total || p->part_index >= p->part_total ||
+        !p->pk_len || p->pk_len >= p->full_len ||
+        (p->sender_pubkey[0] != 2 && p->sender_pubkey[0] != 3))
+        return false;
+    for (size_t i = 0; i < 3; ++i)
+        if (p->chunk_len[i] > DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX ||
+            (p->chunk_len[i] && !p->chunks[i]))
+            return false;
+    return true;
+}
+
+static dogecoin_bool v2_part_canonical(const dogecoin_pqc_carrier_v2_part* p)
+{
+    const size_t chunk_max = DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX;
+    const size_t capacity = DOGECOIN_PQC_CARRIER_MAX_CHUNKS * chunk_max;
+    if (!v2_part_valid(p) || p->part_total != (p->full_len + capacity - 1) / capacity)
+        return false;
+    size_t remaining = p->full_len - (size_t)p->part_index * capacity;
+    for (size_t i = 0; i < DOGECOIN_PQC_CARRIER_MAX_CHUNKS; ++i) {
+        size_t expected = remaining < chunk_max ? remaining : chunk_max;
+        if (p->chunk_len[i] != expected) return false;
+        remaining -= expected;
+    }
+    return true;
+}
+
+static void v2_header(const dogecoin_pqc_carrier_v2_part* p, uint8_t hdr[8])
+{
+    hdr[0] = 2;
+    hdr[1] = p->part_index;
+    hdr[2] = p->part_total;
+    hdr[3] = p->restore_index;
+    hdr[4] = p->pk_len >> 8;
+    hdr[5] = p->pk_len;
+    hdr[6] = p->full_len >> 8;
+    hdr[7] = p->full_len;
+}
+
+dogecoin_bool dogecoin_pqc_carrier_v2_redeem(
+    const dogecoin_pqc_carrier_v2_part* p, cstring** out_redeem)
+{
+    if (!out_redeem || !v2_part_valid(p)) return false;
+    uint8_t hdr[8], script[DOGECOIN_PQC_CARRIER_V2_REDEEM_LEN];
+    v2_header(p, hdr);
+    size_t off = 0;
+    script[off++] = 33;
+    memcpy(script + off, p->sender_pubkey, 33);
+    off += 33;
+    script[off++] = OP_CHECKSIGVERIFY;
+    const uint8_t* data[5] = {p->chunks[2], p->chunks[1], p->chunks[0], hdr, p->tag};
+    size_t lengths[5] = {p->chunk_len[2], p->chunk_len[1], p->chunk_len[0], 8, 8};
+    for (size_t i = 0; i < 5; ++i) {
+        script[off++] = OP_SHA256;
+        script[off++] = 32;
+        sha256_raw(data[i], lengths[i], script + off);
+        off += 32;
+        script[off++] = OP_EQUALVERIFY;
+    }
+    script[off++] = OP_TRUE;
+    *out_redeem = cstr_new_buf(script, off);
+    return *out_redeem != NULL;
+}
+
+static dogecoin_bool v2_push(cstring* s, const uint8_t* p, size_t n)
+{
+    uint8_t prefix[3];
+    size_t plen = 1;
+    if (!n) prefix[0] = OP_0;
+    else if (n == 1 && p[0] >= 1 && p[0] <= 16) prefix[0] = OP_1 + p[0] - 1;
+    else if (n == 1 && p[0] == 0x81) prefix[0] = OP_1NEGATE;
+    else if (n <= 75) prefix[0] = n;
+    else if (n <= 255) {
+        prefix[0] = OP_PUSHDATA1;
+        prefix[1] = n;
+        plen = 2;
+    } else {
+        prefix[0] = OP_PUSHDATA2;
+        prefix[1] = n & 0xff;
+        prefix[2] = n >> 8;
+        plen = 3;
+    }
+    if (!cstr_append_buf(s, prefix, plen)) return false;
+    if (!n || (n == 1 && ((p[0] >= 1 && p[0] <= 16) || p[0] == 0x81)))
+        return true;
+    return cstr_append_buf(s, p, n) != 0;
+}
+
+dogecoin_bool dogecoin_pqc_carrier_v2_scriptsig(
+    const dogecoin_pqc_carrier_v2_part* p, cstring** out_scriptsig)
+{
+    if (!out_scriptsig || !v2_part_canonical(p) || !p->signature ||
+        p->signature_len < DOGECOIN_PQC_MIN_DER_SIG_PUSH_LEN ||
+        p->signature_len > DOGECOIN_PQC_MAX_DER_SIG_PUSH_LEN ||
+        p->signature[p->signature_len - 1] != SIGHASH_ALL)
+        return false;
+    cstring* redeem = NULL;
+    if (!dogecoin_pqc_carrier_v2_redeem(p, &redeem)) return false;
+    cstring* ss = cstr_new_sz(1649);
+    if (!ss) {
+        cstr_free(redeem, true);
+        return false;
+    }
+    uint8_t hdr[8];
+    v2_header(p, hdr);
+    dogecoin_bool ok = v2_push(ss, p->tag, 8) && v2_push(ss, hdr, 8);
+    for (size_t i = 0; ok && i < 3; ++i)
+        ok = v2_push(ss, p->chunks[i], p->chunk_len[i]);
+    ok = ok && v2_push(ss, p->signature, p->signature_len) &&
+         v2_push(ss, (const uint8_t*)redeem->str, redeem->len) && ss->len <= 1650;
+    cstr_free(redeem, true);
+    if (!ok) {
+        cstr_free(ss, true);
+        return false;
+    }
+    *out_scriptsig = ss;
+    return true;
+}
+
+static dogecoin_bool v2_read_push(const uint8_t* s, size_t len, size_t* off,
+                                  const uint8_t** out, size_t* outlen)
+{
+    static const uint8_t small[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x81};
+    if (*off >= len) return false;
+    uint8_t op = s[*off];
+    if (op >= OP_1 && op <= OP_16) {
+        ++*off;
+        *out = &small[op - OP_1];
+        *outlen = 1;
+        return true;
+    }
+    if (op == OP_1NEGATE) {
+        ++*off;
+        *out = &small[16];
+        *outlen = 1;
+        return true;
+    }
+    if (!read_push(s, len, off, out, outlen)) return false;
+    if ((op == OP_PUSHDATA1 && *outlen < 76) ||
+        (op == OP_PUSHDATA2 && *outlen <= 255) ||
+        (*outlen == 1 && ((*out)[0] == 0x81 || ((*out)[0] >= 1 && (*out)[0] <= 16))))
+        return false;
+    return true;
+}
+
+dogecoin_bool dogecoin_pqc_carrier_v2_parse(
+    const cstring* ss, dogecoin_pqc_carrier_v2_part* out)
+{
+    if (!ss || !out || ss->len > 1650) return false;
+    const uint8_t* s = (const uint8_t*)ss->str;
+    const uint8_t* p;
+    size_t off = 0, n;
+    dogecoin_pqc_carrier_v2_part part = {0};
+    if (!v2_read_push(s, ss->len, &off, &p, &n) || n != 8) return false;
+    memcpy(part.tag, p, 8);
+    if (!v2_read_push(s, ss->len, &off, &p, &n) || n != 8 || p[0] != 2) return false;
+    part.part_index = p[1]; part.part_total = p[2]; part.restore_index = p[3];
+    part.pk_len = ((uint16_t)p[4] << 8) | p[5];
+    part.full_len = ((uint16_t)p[6] << 8) | p[7];
+    for (size_t i = 0; i < 3; ++i)
+        if (!v2_read_push(s, ss->len, &off, &part.chunks[i], &part.chunk_len[i]))
+            return false;
+    if (!v2_read_push(s, ss->len, &off, &part.signature, &part.signature_len) ||
+        part.signature_len < DOGECOIN_PQC_MIN_DER_SIG_PUSH_LEN ||
+        part.signature_len > DOGECOIN_PQC_MAX_DER_SIG_PUSH_LEN ||
+        part.signature[part.signature_len - 1] != SIGHASH_ALL ||
+        !v2_read_push(s, ss->len, &off, &p, &n) ||
+        n != DOGECOIN_PQC_CARRIER_V2_REDEEM_LEN || off != ss->len || p[0] != 33)
+        return false;
+    memcpy(part.sender_pubkey, p + 1, 33);
+    cstring* expected = NULL;
+    if (!v2_part_canonical(&part) ||
+        !dogecoin_pqc_carrier_v2_redeem(&part, &expected)) return false;
+    dogecoin_bool ok = memcmp(p, expected->str, n) == 0;
+    cstr_free(expected, true);
+    if (!ok) return false;
+    *out = part;
+    return true;
+}
+
+static dogecoin_bool v2_pq_verify(const uint8_t tag[4],
+                                  const uint8_t* pk, size_t pk_len,
+                                  const uint8_t* msg, size_t msg_len,
+                                  const uint8_t* sig, size_t sig_len)
+{
+#ifdef USE_LIBOQS
+    if (!memcmp(tag, "FLC1", 4))
+        return dogecoin_falcon512_verify(pk, pk_len, msg, msg_len, sig, sig_len);
+    if (!memcmp(tag, "DIL2", 4))
+        return dogecoin_mldsa44_phase1_verify(pk, pk_len, msg, msg_len, sig, sig_len);
+#endif
+#ifdef USE_RACCOON_G
+    if (!memcmp(tag, "RCG4", 4))
+        return dogecoin_raccoong44_verify(pk, pk_len, msg, msg_len, sig, sig_len);
+#endif
+    (void)tag; (void)pk; (void)pk_len; (void)msg; (void)msg_len;
+    (void)sig; (void)sig_len;
+    return false;
+}
+
+dogecoin_bool dogecoin_pqc_carrier_v2_extract(
+    const dogecoin_tx* txr, uint8_t out_tag4[4],
+    uint8_t** out_pk, size_t* out_pk_len,
+    uint8_t** out_sig, size_t* out_sig_len,
+    uint8_t out_commitment[32])
+{
+    if (!txr || !txr->vin || !out_tag4 || !out_pk || !out_pk_len ||
+        !out_sig || !out_sig_len || !out_commitment)
+        return false;
+    *out_pk = NULL; *out_sig = NULL;
+    *out_pk_len = 0; *out_sig_len = 0;
+    dogecoin_pqc_carrier_v2_part parts[255];
+    dogecoin_bool seen[255] = {0};
+    uint8_t tag8[8] = {0}, total = 0;
+    uint16_t pk_len = 0, full_len = 0;
+    size_t found = 0;
+    for (size_t i = 0; i < txr->vin->len; ++i) {
+        const dogecoin_tx_in* in = vector_idx(txr->vin, i);
+        dogecoin_pqc_carrier_v2_part part;
+        if (!in || !dogecoin_pqc_carrier_v2_parse(in->script_sig, &part))
+            continue;
+        if (!found) {
+            memcpy(tag8, part.tag, 8);
+            total = part.part_total; pk_len = part.pk_len; full_len = part.full_len;
+        }
+        if (memcmp(tag8, part.tag, 8) || part.part_total != total ||
+            part.pk_len != pk_len || part.full_len != full_len ||
+            part.part_index >= total || seen[part.part_index])
+            return false;
+        seen[part.part_index] = true;
+        parts[part.part_index] = part;
+        ++found;
+    }
+    if (!found || found != total || !total || !pk_len || pk_len >= full_len)
+        return false;
+    size_t capacity = (size_t)total * 3 * DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX;
+    uint8_t* full = dogecoin_malloc(full_len);
+    if (!full) return false;
+    size_t written = 0;
+    for (size_t i = 0; i < total; ++i) {
+        for (size_t j = 0; j < 3; ++j) {
+            size_t n = parts[i].chunk_len[j];
+            if (n) memcpy(full + written, parts[i].chunks[j], n);
+            written += n;
+        }
+    }
+    dogecoin_bool ok = written == full_len && full_len <= capacity;
+    if (!ok) {
+        dogecoin_free(full);
+        return false;
+    }
+    uint8_t* pk = dogecoin_malloc(pk_len);
+    uint8_t* sig = dogecoin_malloc(full_len - pk_len);
+    if (!pk || !sig) {
+        if (pk) dogecoin_free(pk);
+        if (sig) dogecoin_free(sig);
+        dogecoin_free(full);
+        return false;
+    }
+    memcpy(pk, full, pk_len);
+    memcpy(sig, full + pk_len, full_len - pk_len);
+    sha256_raw(full, full_len, out_commitment);
+    memcpy(out_tag4, tag8, 4);
+    *out_pk = pk; *out_pk_len = pk_len;
+    *out_sig = sig; *out_sig_len = full_len - pk_len;
+    dogecoin_free(full);
+    return true;
+}
+
+static dogecoin_tx* v2_clone_tx(const dogecoin_tx* source)
+{
+    if (!source) return NULL;
+    dogecoin_tx* copy = dogecoin_tx_new();
+    if (!copy) return NULL;
+    dogecoin_tx_copy(copy, source);
+    for (size_t i = 0; i < copy->vin->len; ++i) {
+        dogecoin_tx_in* in = vector_idx(copy->vin, i);
+        if (!in->script_sig) in->script_sig = cstr_new_sz(0);
+        if (!in->script_sig) {
+            dogecoin_tx_free(copy);
+            return NULL;
+        }
+    }
+    return copy;
+}
+
+dogecoin_bool dogecoin_pqc_carrier_v2_build_commit_tx(
+    const dogecoin_tx* base, const cstring* prev_script,
+    const uint8_t tag4[4], uint8_t restore_index, uint64_t carrier_value,
+    const dogecoin_pubkey* sender_pubkey,
+    const uint8_t* pk, size_t pk_len, const uint8_t* sig, size_t sig_len,
+    dogecoin_tx** out_txc)
+{
+    if (!base || !base->vin || !base->vin->len || !base->vout || !base->vout->len ||
+        !prev_script || !tag4 || !sender_pubkey || !sender_pubkey->compressed ||
+        !pk || !sig || !out_txc || restore_index >= base->vout->len ||
+        restore_index >= 255 || carrier_value > INT64_MAX)
+        return false;
+    *out_txc = NULL;
+    if ((memcmp(tag4, "FLC1", 4) && memcmp(tag4, "DIL2", 4) && memcmp(tag4, "RCG4", 4)) ||
+        !dogecoin_ecc_verify_pubkey(sender_pubkey->pubkey, true))
+        return false;
+    const uint8_t* p2pkh = (const uint8_t*)prev_script->str;
+    if (prev_script->len != 25 || p2pkh[0] != OP_DUP || p2pkh[1] != OP_HASH160 ||
+        p2pkh[2] != 20 || p2pkh[23] != OP_EQUALVERIFY || p2pkh[24] != OP_CHECKSIG)
+        return false;
+    uint8_t sender_hash[20];
+    hash160(sender_pubkey->pubkey, 33, sender_hash);
+    if (memcmp(sender_hash, p2pkh + 3, 20)) return false;
+    for (size_t i = 0; i < base->vout->len; ++i) {
+        const dogecoin_tx_out* out = vector_idx(base->vout, i);
+        if (!out || !out->script_pubkey) return false;
+        const uint8_t* script = (const uint8_t*)out->script_pubkey->str;
+        if (out->script_pubkey->len == 38 && script[0] == OP_RETURN &&
+            script[1] == 36 && (!memcmp(script + 2, "FLC1", 4) ||
+                                !memcmp(script + 2, "DIL2", 4) ||
+                                !memcmp(script + 2, "RCG4", 4)))
+            return false;
+    }
+    dogecoin_tx* sighash_tx = v2_clone_tx(base);
+    if (!sighash_tx) return false;
+    uint8_t sighash[32];
+    dogecoin_bool hash_ok = dogecoin_tx_sighash32(
+        sighash_tx, prev_script, 0, SIGHASH_ALL, sighash);
+    dogecoin_tx_free(sighash_tx);
+    if (!hash_ok ||
+        !v2_pq_verify(tag4, pk, pk_len, sighash, sizeof(sighash), sig, sig_len))
+        return false;
+    if (!pk_len || !sig_len || pk_len > UINT16_MAX || sig_len > UINT16_MAX ||
+        pk_len > UINT16_MAX - sig_len)
+        return false;
+    size_t full_len = pk_len + sig_len;
+    size_t count = (full_len + (3 * DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX) - 1) /
+                   (3 * DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX);
+    if (!count || count > 255 || carrier_value && count > (size_t)(INT64_MAX / carrier_value))
+        return false;
+    uint64_t total_value = count * carrier_value;
+    dogecoin_tx_out* restore = vector_idx(base->vout, restore_index);
+    if (!restore || restore->value < 0 || (uint64_t)restore->value < total_value)
+        return false;
+
+    dogecoin_tx* txc = v2_clone_tx(base);
+    if (!txc) return false;
+    restore = vector_idx(txc->vout, restore_index);
+    restore->value -= (int64_t)total_value;
+    uint8_t commit[32], commit_script[38];
+    sha256_context ctx;
+    sha256_init(&ctx); sha256_write(&ctx, pk, pk_len); sha256_write(&ctx, sig, sig_len);
+    sha256_finalize(&ctx, commit);
+    commit_script[0] = OP_RETURN; commit_script[1] = 36;
+    memcpy(commit_script + 2, tag4, 4); memcpy(commit_script + 6, commit, 32);
+    dogecoin_tx_out* commit_out = dogecoin_tx_out_new();
+    if (!commit_out) { dogecoin_tx_free(txc); return false; }
+    commit_out->value = 0;
+    commit_out->script_pubkey = cstr_new_buf(commit_script, sizeof(commit_script));
+    if (!commit_out->script_pubkey || !vector_add(txc->vout, commit_out)) {
+        dogecoin_tx_out_free(commit_out); dogecoin_tx_free(txc); return false;
+    }
+    uint8_t tag8[8]; memcpy(tag8, tag4, 4); memcpy(tag8 + 4, "FULL", 4);
+    const uint8_t* full = NULL;
+    uint8_t* payload = dogecoin_malloc(full_len);
+    if (!payload) { dogecoin_tx_free(txc); return false; }
+    memcpy(payload, pk, pk_len); memcpy(payload + pk_len, sig, sig_len);
+    full = payload;
+    dogecoin_bool ok = true;
+    for (size_t i = 0; ok && i < count; ++i) {
+        dogecoin_pqc_carrier_v2_part part = {0};
+        memcpy(part.tag, tag8, 8);
+        part.part_index = i; part.part_total = count; part.restore_index = restore_index;
+        part.pk_len = pk_len; part.full_len = full_len;
+        memcpy(part.sender_pubkey, sender_pubkey->pubkey, 33);
+        size_t pos = i * 3 * DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX;
+        for (size_t j = 0; j < 3; ++j) {
+            size_t n = full_len - pos;
+            if (n > DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX) n = DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX;
+            part.chunks[j] = full + pos; part.chunk_len[j] = n; pos += n;
+        }
+        cstring *redeem = NULL, *spk = NULL;
+        ok = dogecoin_pqc_carrier_v2_redeem(&part, &redeem) &&
+             dogecoin_pqc_carrier_build_p2sh_scriptpubkey(redeem, &spk);
+        dogecoin_tx_out* out = ok ? dogecoin_tx_out_new() : NULL;
+        if (ok && out) {
+            out->value = (int64_t)carrier_value;
+            out->script_pubkey = cstr_new_buf(spk->str, spk->len);
+            ok = out->script_pubkey && vector_add(txc->vout, out);
+        } else ok = false;
+        if (!ok && out) dogecoin_tx_out_free(out);
+        if (spk) cstr_free(spk, true);
+        if (redeem) cstr_free(redeem, true);
+    }
+    dogecoin_free(payload);
+    if (!ok) { dogecoin_tx_free(txc); return false; }
+    *out_txc = txc;
+    return true;
+}
+
+dogecoin_bool dogecoin_pqc_carrier_v2_build_reveal_tx(
+    const dogecoin_tx* txc, const dogecoin_tx* txr_template,
+    const cstring* prev_script, const uint8_t tag4[4], uint8_t restore_index,
+    const dogecoin_key* sender_key, const uint8_t* pk, size_t pk_len,
+    const uint8_t* sig, size_t sig_len, dogecoin_tx** out_txr)
+{
+    if (!txc || !txr_template || !txr_template->vin || !prev_script ||
+        !tag4 || !sender_key || !pk || !sig || !out_txr ||
+        !dogecoin_privkey_is_valid(sender_key))
+        return false;
+    *out_txr = NULL;
+    uint8_t commit[32], commit_script[38], tag8[8];
+    sha256_context ctx;
+    sha256_init(&ctx); sha256_write(&ctx, pk, pk_len); sha256_write(&ctx, sig, sig_len);
+    sha256_finalize(&ctx, commit);
+    size_t commit_index = SIZE_MAX, commit_count = 0;
+    if (!txc->vout) return false;
+    for (size_t i = 0; i < txc->vout->len; ++i) {
+        const dogecoin_tx_out* out = vector_idx(txc->vout, i);
+        if (!out || !out->script_pubkey) return false;
+        const uint8_t* script = (const uint8_t*)out->script_pubkey->str;
+        if (out->script_pubkey->len == 38 && script[0] == OP_RETURN &&
+            script[1] == 36 && (!memcmp(script + 2, "FLC1", 4) ||
+                                !memcmp(script + 2, "DIL2", 4) ||
+                                !memcmp(script + 2, "RCG4", 4))) {
+            if (memcmp(script + 2, tag4, 4) || memcmp(script + 6, commit, 32)) return false;
+            commit_index = i; ++commit_count;
+        }
+    }
+    if (commit_count != 1 || commit_index == 0 || txc->vout->len <= commit_index + 1 ||
+        txc->vout->len - commit_index - 1 != txr_template->vin->len ||
+        txr_template->vin->len > 255)
+        return false;
+    if (!pk_len || !sig_len || pk_len > UINT16_MAX || sig_len > UINT16_MAX ||
+        pk_len > UINT16_MAX - sig_len) return false;
+    size_t full_len = pk_len + sig_len;
+    size_t count = txr_template->vin->len;
+    const size_t part_capacity = DOGECOIN_PQC_CARRIER_MAX_CHUNKS *
+                                 DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX;
+    if ((full_len + part_capacity - 1) / part_capacity != count) return false;
+    uint8_t* full = dogecoin_malloc(full_len);
+    if (!full) return false;
+    memcpy(full, pk, pk_len); memcpy(full + pk_len, sig, sig_len);
+    dogecoin_pubkey sender_pub;
+    dogecoin_pubkey_init(&sender_pub);
+    dogecoin_pubkey_from_key(sender_key, &sender_pub);
+    if (!sender_pub.compressed) { dogecoin_free(full); return false; }
+    uint256_t txid;
+    dogecoin_tx_hash(txc, txid);
+    dogecoin_bool* seen = dogecoin_calloc(count, sizeof(dogecoin_bool));
+    if (!seen) { dogecoin_free(full); return false; }
+    dogecoin_tx* txr = v2_clone_tx(txr_template);
+    if (!txr) { dogecoin_free(seen); dogecoin_free(full); return false; }
+    memcpy(tag8, tag4, 4); memcpy(tag8 + 4, "FULL", 4);
+    dogecoin_bool ok = true;
+    for (size_t vi = 0; ok && vi < count; ++vi) {
+        dogecoin_tx_in* in = vector_idx(txr->vin, vi);
+        if (memcmp(in->prevout.hash, txid, sizeof(txid)) ||
+            in->prevout.n <= commit_index || in->prevout.n >= txc->vout->len) { ok = false; break; }
+        size_t part_index = in->prevout.n - commit_index - 1;
+        if (part_index >= count || seen[part_index]) { ok = false; break; }
+        seen[part_index] = true;
+        dogecoin_pqc_carrier_v2_part part = {0};
+        memcpy(part.tag, tag8, 8);
+        part.part_index = part_index; part.part_total = count;
+        part.restore_index = restore_index;
+        part.pk_len = pk_len; part.full_len = full_len;
+        memcpy(part.sender_pubkey, sender_pub.pubkey, 33);
+        size_t pos = part_index * part_capacity;
+        for (size_t j = 0; j < 3; ++j) {
+            size_t n = full_len - pos;
+            if (n > DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX)
+                n = DOGECOIN_PQC_CARRIER_V2_CHUNK_MAX;
+            part.chunks[j] = full + pos; part.chunk_len[j] = n; pos += n;
+        }
+        cstring *redeem = NULL, *spk = NULL;
+        ok = dogecoin_pqc_carrier_v2_redeem(&part, &redeem) &&
+             dogecoin_pqc_carrier_build_p2sh_scriptpubkey(redeem, &spk);
+        const dogecoin_tx_out* carrier = vector_idx(txc->vout, in->prevout.n);
+        ok = ok && cstr_equal(spk, carrier->script_pubkey);
+        dogecoin_tx_in* target = vector_idx(txr->vin, vi);
+        if (ok) {
+            if (!target->script_sig) target->script_sig = cstr_new_sz(0);
+            else cstr_resize(target->script_sig, 0);
+            uint8_t sighash[32], der[72];
+            size_t der_len = sizeof(der);
+            ok = target->script_sig &&
+                 dogecoin_tx_sighash32(txr, redeem, vi, SIGHASH_ALL, sighash) &&
+                 dogecoin_key_sign_hash(sender_key, sighash, der, &der_len);
+            if (ok) {
+                uint8_t encoded[73];
+                memcpy(encoded, der, der_len); encoded[der_len++] = SIGHASH_ALL;
+                part.signature = encoded; part.signature_len = der_len;
+                cstring* scriptsig = NULL;
+                ok = dogecoin_pqc_carrier_v2_scriptsig(&part, &scriptsig);
+                if (ok) { cstr_free(target->script_sig, true); target->script_sig = scriptsig; }
+            }
+        }
+        if (spk) cstr_free(spk, true);
+        if (redeem) cstr_free(redeem, true);
+    }
+    dogecoin_free(seen); dogecoin_free(full);
+    if (ok) ok = dogecoin_pqc_carrier_v2_verify(
+        txc, txr, prev_script, 0, 0, 0, 1, NULL);
+    if (!ok) { dogecoin_tx_free(txr); return false; }
+    *out_txr = txr;
+    return true;
 }
 
 /**
@@ -423,6 +933,159 @@ dogecoin_bool dogecoin_tx_add_pqc_carrier_outputs(
     return true;
 }
 
+dogecoin_bool dogecoin_pqc_carrier_v2_verify(
+    const dogecoin_tx* txc, const dogecoin_tx* txr,
+    const cstring* input0_prevout_script,
+    uint32_t txc_height, uint32_t txc_position,
+    uint32_t txr_height, uint32_t txr_position,
+    uint8_t out_sighash[32])
+{
+    if (out_sighash) memset(out_sighash, 0, 32);
+    if (!txc || !txr || !input0_prevout_script ||
+        !txc->vin || !txc->vin->len || !txc->vout || !txr->vin || !txr->vout ||
+        txr_height < txc_height || txr_height - txc_height > 144 ||
+        (txr_height == txc_height && txr_position <= txc_position))
+        return false;
+    for (size_t i = 0; i < txc->vin->len; ++i) {
+        const dogecoin_tx_in* in = vector_idx(txc->vin, i);
+        if (!in || !in->script_sig) return false;
+    }
+    for (size_t i = 0; i < txr->vin->len; ++i) {
+        const dogecoin_tx_in* in = vector_idx(txr->vin, i);
+        if (!in || !in->script_sig) return false;
+    }
+    for (size_t i = 0; i < txr->vout->len; ++i)
+        if (!vector_idx(txr->vout, i)) return false;
+
+    size_t commit_index = 0, commits = 0;
+    const uint8_t* commitment = NULL;
+    uint8_t tag[8];
+    for (size_t i = 0; i < txc->vout->len; ++i) {
+        const dogecoin_tx_out* out = vector_idx(txc->vout, i);
+        if (!out || !out->script_pubkey) return false;
+        const uint8_t* s = (const uint8_t*)out->script_pubkey->str;
+        if (out->script_pubkey->len == 38 && s[0] == OP_RETURN && s[1] == 36 &&
+            (!memcmp(s + 2, "FLC1", 4) || !memcmp(s + 2, "DIL2", 4) ||
+             !memcmp(s + 2, "RCG4", 4))) {
+            if (out->value != 0) return false;
+            ++commits;
+            commit_index = i;
+            commitment = s + 6;
+            memcpy(tag, s + 2, 4);
+            memcpy(tag + 4, "FULL", 4);
+        }
+    }
+    if (commits != 1 || commit_index == 0 || txc->vout->len <= commit_index + 1 ||
+        txc->vout->len - commit_index - 1 > 255)
+        return false;
+    size_t total = txc->vout->len - commit_index - 1;
+    dogecoin_pqc_carrier_v2_part parts[255];
+    dogecoin_bool seen_parts[255] = {0}, seen_outputs[255] = {0};
+    uint256_t txid;
+    dogecoin_tx_hash(txc, txid);
+    size_t found = 0;
+    int64_t carrier_value = 0;
+    for (size_t i = 0; i < txr->vin->len; ++i) {
+        const dogecoin_tx_in* in = vector_idx(txr->vin, i);
+        if (!in || memcmp(in->prevout.hash, txid, sizeof(txid)) ||
+            in->prevout.n <= commit_index || in->prevout.n >= txc->vout->len)
+            continue;
+        size_t output_index = in->prevout.n - commit_index - 1;
+        dogecoin_pqc_carrier_v2_part part;
+        if (seen_outputs[output_index] || !dogecoin_pqc_carrier_v2_parse(in->script_sig, &part) ||
+            memcmp(part.tag, tag, 8) || part.part_total != total ||
+            part.part_index >= total || seen_parts[part.part_index])
+            return false;
+        const dogecoin_tx_out* carrier = vector_idx(txc->vout, in->prevout.n);
+        if (carrier->value < 0 || carrier->value > INT64_MAX - carrier_value) return false;
+        carrier_value += carrier->value;
+        cstring *redeem = NULL, *spk = NULL;
+        if (!dogecoin_pqc_carrier_v2_redeem(&part, &redeem)) return false;
+        dogecoin_bool ok = dogecoin_pqc_carrier_build_p2sh_scriptpubkey(redeem, &spk) &&
+            cstr_equal(spk, carrier->script_pubkey);
+        uint8_t sighash[32], sig[73];
+        memcpy(sig, part.signature, part.signature_len);
+        ok = ok && dogecoin_tx_sighash32(txr, redeem, i, SIGHASH_ALL, sighash) &&
+            dogecoin_ecc_verify_sig(part.sender_pubkey, true, sighash, sig, part.signature_len - 1);
+        if (spk) cstr_free(spk, true);
+        cstr_free(redeem, true);
+        if (!ok) return false;
+        seen_outputs[output_index] = true;
+        seen_parts[part.part_index] = true;
+        parts[part.part_index] = part;
+        ++found;
+    }
+    if (found != total) return false;
+    const dogecoin_pqc_carrier_v2_part* first = &parts[0];
+    if (first->restore_index >= commit_index) return false;
+    size_t length = 0;
+    for (size_t i = 0; i < total; ++i) {
+        if (parts[i].pk_len != first->pk_len || parts[i].full_len != first->full_len ||
+            parts[i].restore_index != first->restore_index) return false;
+        for (size_t j = 0; j < 3; ++j) length += parts[i].chunk_len[j];
+    }
+    if (length != first->full_len) return false;
+    uint8_t* payload = dogecoin_malloc(first->full_len);
+    if (!payload) return false;
+    size_t written = 0;
+    for (size_t i = 0; i < total; ++i) {
+        for (size_t j = 0; j < 3; ++j) {
+            size_t n = parts[i].chunk_len[j];
+            if (n) memcpy(payload + written, parts[i].chunks[j], n);
+            written += n;
+        }
+    }
+    uint8_t hash[32];
+    sha256_raw(payload, first->full_len, hash);
+    dogecoin_bool ok = memcmp(hash, commitment, 32) == 0;
+
+    const dogecoin_tx_in* first_input = vector_idx(txc->vin, 0);
+    const cstring* prev_script = input0_prevout_script;
+    const uint8_t* script = (const uint8_t*)prev_script->str;
+    const uint8_t *sig, *pub;
+    size_t off = 0, siglen, publen;
+    if (!first_input || !first_input->script_sig || prev_script->len != 25 ||
+        script[0] != OP_DUP || script[1] != OP_HASH160 || script[2] != 20 ||
+        script[23] != OP_EQUALVERIFY || script[24] != OP_CHECKSIG ||
+        !v2_read_push((const uint8_t*)first_input->script_sig->str, first_input->script_sig->len,
+                      &off, &sig, &siglen) ||
+        !v2_read_push((const uint8_t*)first_input->script_sig->str, first_input->script_sig->len,
+                      &off, &pub, &publen) ||
+        off != first_input->script_sig->len || siglen < 9 || siglen > 73 || publen != 33 ||
+        sig[siglen - 1] != SIGHASH_ALL ||
+        (pub[0] != 2 && pub[0] != 3)) ok = false;
+    uint8_t sigcopy[73], pubhash[20];
+    if (ok) {
+        hash160(pub, publen, pubhash);
+        memcpy(sigcopy, sig, siglen);
+        ok = !memcmp(pubhash, script + 3, 20) &&
+            dogecoin_tx_sighash32(txc, prev_script, 0, sig[siglen - 1], hash) &&
+            dogecoin_ecc_verify_sig(pub, true, hash, sigcopy, siglen - 1);
+    }
+    dogecoin_tx* base = NULL;
+    if (ok) {
+        base = dogecoin_tx_new();
+        if (!base) ok = false;
+    }
+    if (ok) {
+        dogecoin_tx_copy(base, txc);
+        vector_remove_range(base->vout, commit_index, base->vout->len - commit_index);
+        dogecoin_tx_out* restored = vector_idx(base->vout, first->restore_index);
+        if (restored->value < 0 || restored->value > INT64_MAX - carrier_value) ok = false;
+        else restored->value += carrier_value;
+        if (ok) ok = dogecoin_tx_sighash32(base, prev_script, 0, sig[siglen - 1], hash);
+    }
+    if (ok) {
+        const uint8_t* pq_sig = payload + first->pk_len;
+        size_t pq_sig_len = first->full_len - first->pk_len;
+        ok = v2_pq_verify(tag, payload, first->pk_len, hash, 32, pq_sig, pq_sig_len);
+    }
+    if (ok && out_sighash) memcpy(out_sighash, hash, 32);
+    if (base) dogecoin_tx_free(base);
+    dogecoin_free(payload);
+    return ok;
+}
+
 #if defined(USE_LIBOQS) || defined(USE_RACCOON_G)
 
 /**
@@ -504,7 +1167,8 @@ dogecoin_bool dogecoin_pqc_carrier_extract_scriptsig(
         break;
     }
 
-    if (!found_any || discovered_total == 0 || discovered_full_len == 0 || discovered_pk_len == 0)
+    if (!found_any || discovered_total == 0 || discovered_pk_len == 0 ||
+        discovered_pk_len >= discovered_full_len)
         return false;
 
     /* Allocate part collection arrays */
@@ -519,7 +1183,7 @@ dogecoin_bool dogecoin_pqc_carrier_extract_scriptsig(
     uint8_t parts_found = 0;
 
     /* Second pass: collect all parts with matching tag */
-    for (size_t vin = 0; vin < tx->vin->len && parts_found < discovered_total; vin++) {
+    for (size_t vin = 0; vin < tx->vin->len; vin++) {
         dogecoin_tx_in* tx_in = vector_idx(tx->vin, vin);
         if (!tx_in || !tx_in->script_sig || tx_in->script_sig->len < 20)
             continue;
@@ -535,16 +1199,16 @@ dogecoin_bool dogecoin_pqc_carrier_extract_scriptsig(
         }
         if (rd) cstr_free(rd, true);
 
-        if (memcmp(tag8, match_tag, DOGECOIN_PQC_CARRIER_TAG_LEN) != 0 ||
-            pt != discovered_total || pi >= discovered_total) {
+        if (memcmp(tag8, match_tag, DOGECOIN_PQC_CARRIER_TAG_LEN) != 0) {
             if (pd) dogecoin_free(pd);
             continue;
         }
 
-        if (parts_data[pi]) {
-            /* Duplicate part_index -- skip */
+        if (pt != discovered_total || pi >= discovered_total ||
+            pk_l != discovered_pk_len || fl != discovered_full_len ||
+            parts_data[pi]) {
             if (pd) dogecoin_free(pd);
-            continue;
+            goto invalid_parts;
         }
         parts_data[pi] = pd;
         parts_len[pi] = pdl;
@@ -553,6 +1217,7 @@ dogecoin_bool dogecoin_pqc_carrier_extract_scriptsig(
 
     /* Verify all parts were collected */
     if (parts_found != discovered_total) {
+invalid_parts:
         for (uint8_t i = 0; i < discovered_total; i++) {
             if (parts_data[i]) dogecoin_free(parts_data[i]);
         }
@@ -565,6 +1230,9 @@ dogecoin_bool dogecoin_pqc_carrier_extract_scriptsig(
     size_t total_len = 0;
     for (uint8_t i = 0; i < discovered_total; i++)
         total_len += parts_len[i];
+
+    if (total_len < (size_t)discovered_full_len)
+        goto invalid_parts;
 
     /* Truncate to full_len if parts carry padding beyond payload */
     if (total_len > (size_t)discovered_full_len)
