@@ -34,10 +34,15 @@
 #include <dogecoin/headersdb.h>
 #include <dogecoin/net.h>
 #include <dogecoin/tx.h>
+#include <stddef.h>
 
 #define SPV_STATS_RING 4096
 
 LIBDOGECOIN_BEGIN_DECL
+
+LIBDOGECOIN_API dogecoin_bool dogecoin_spv_block_transactions_match_header(
+    const uint8_t* serialized_txs, size_t serialized_txs_len, uint32_t tx_count,
+    const uint256_t expected_merkle_root);
 
 enum SPV_CLIENT_STATE {
     SPV_HEADER_SYNC_FLAG        = (1 << 0),
@@ -194,6 +199,14 @@ LIBDOGECOIN_API dogecoin_bool dogecoin_spv_client_enable_genesis_headers(dogecoi
 
 LIBDOGECOIN_API dogecoin_spv_client* dogecoin_spv_client_new(const dogecoin_chainparams *params, dogecoin_bool debug, dogecoin_bool headers_memonly, dogecoin_bool use_checkpoints, dogecoin_bool full_sync, int maxnodes, const char *http_server);
 LIBDOGECOIN_API void dogecoin_spv_client_free(dogecoin_spv_client *client);
+#if defined(USE_TESTS) && (defined(USE_LIBOQS) || defined(USE_RACCOON_G))
+typedef struct dogecoin_wallet_ dogecoin_wallet;
+LIBDOGECOIN_API dogecoin_bool dogecoin_spv_test_pqc_v2_pair(
+    dogecoin_spv_client* client, dogecoin_wallet* wallet,
+    const dogecoin_tx* txc, const dogecoin_tx* txr,
+    uint32_t txc_height, uint32_t txc_position,
+    uint32_t txr_height, uint32_t txr_position);
+#endif
 LIBDOGECOIN_API dogecoin_bool dogecoin_spv_client_load(dogecoin_spv_client *client, const char *file_path, dogecoin_bool prompt);
 LIBDOGECOIN_API void dogecoin_spv_client_discover_peers(dogecoin_spv_client *client, const char *ips);
 LIBDOGECOIN_API void dogecoin_spv_client_runloop(dogecoin_spv_client *client);

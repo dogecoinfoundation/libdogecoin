@@ -461,10 +461,10 @@ TARGET_SOURCES(${LIBDOGECOIN_NAME} PRIVATE
 )
 ENDIF()
 # pqc_carrier.c provides the P2SH carrier helpers shared by the PQ and ZK
-# carriers; build it whenever either is enabled.  pqc_falcon.c (Falcon-512
+# carriers; build it whenever any backend is enabled.  pqc_falcon.c (Falcon-512
 # helpers) is only needed when LIBOQS is on — the ZK carrier no longer
 # depends on it now that dogecoin_tx_sighash32 lives in src/tx.c.
-IF(USE_LIBOQS OR USE_ZK_CARRIER)
+IF(USE_LIBOQS OR USE_RACCOON_G OR USE_ZK_CARRIER)
 TARGET_SOURCES(${LIBDOGECOIN_NAME} PRIVATE
     src/pqc_carrier.c
 )
@@ -481,6 +481,9 @@ TARGET_SOURCES(${LIBDOGECOIN_NAME} PRIVATE
     src/raccoon_g/raccoong.c
 )
 TARGET_LINK_LIBRARIES(${LIBDOGECOIN_NAME} ${LIBMPFR} ${LIBGMP})
+IF(NOT WIN32)
+TARGET_LINK_LIBRARIES(${LIBDOGECOIN_NAME} m)
+ENDIF()
 ENDIF()
 IF(USE_ZK_CARRIER)
 TARGET_SOURCES(${LIBDOGECOIN_NAME} PRIVATE
@@ -779,6 +782,22 @@ IF(WITH_TOOLS)
         TARGET_LINK_LIBRARIES(such ${LIBS})
     ENDIF()
     TARGET_INCLUDE_DIRECTORIES(such ${visibility} src)
+
+        IF(USE_TESTS AND USE_LIBOQS)
+            ADD_TEST(NAME mldsa44_phase1_cli
+                COMMAND ${CMAKE_COMMAND}
+                    -DSUCH_EXE=$<TARGET_FILE:such>
+                    -P ${PROJECT_SOURCE_DIR}/contrib/mldsa44_phase1_cli_test.cmake)
+        ENDIF()
+
+        IF(USE_TESTS AND USE_RACCOON_G)
+            SET_TESTS_PROPERTIES(${LIBDOGECOIN_NAME}_tests PROPERTIES
+                ENVIRONMENT "DOGECOIN_SUCH_PATH=$<TARGET_FILE:such>")
+            ADD_TEST(NAME raccoong_v2_cli_validation
+                COMMAND ${CMAKE_COMMAND}
+                    -DSUCH_EXE=$<TARGET_FILE:such>
+                    -P ${PROJECT_SOURCE_DIR}/contrib/raccoong_v2_cli_test.cmake)
+        ENDIF()
 
     # Thread-safe variant: same sources, DOGECOIN_TS routes through the `_ts`
     # library APIs (see doc/thread_safety.md).

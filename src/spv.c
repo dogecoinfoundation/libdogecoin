@@ -59,6 +59,7 @@
 #include <dogecoin/spv.h>
 #include <dogecoin/smpv.h>
 #include <dogecoin/tx.h>
+#include <dogecoin/wallet.h>
 #include <dogecoin/utils.h>
 #include <dogecoin/validation.h>
 #include <dogecoin/vector.h>
@@ -187,6 +188,43 @@ static dogecoin_bool spv_log_merkle_match(const uint8_t txid[32], uint32_t pos, 
     c->client->nodegroup->log_write_cb("[merkle][decode] block_height=%d txid=%s pos=%u consumed=%d\n",
         match_height, txid_hex, pos, consumed ? 1 : 0);
     return true;
+}
+
+dogecoin_bool dogecoin_spv_block_transactions_match_header(
+    const uint8_t* serialized_txs, size_t serialized_txs_len, uint32_t tx_count,
+    const uint256_t expected_merkle_root)
+{
+    if (!serialized_txs || !expected_merkle_root || !tx_count ||
+        tx_count > serialized_txs_len / 60)
+        return false;
+
+    uint256_t* txids = dogecoin_calloc(tx_count, sizeof(uint256_t));
+    if (!txids) return false;
+    struct const_buffer scan = {serialized_txs, serialized_txs_len};
+    dogecoin_bool ok = true;
+    for (uint32_t i = 0; ok && i < tx_count; ++i) {
+        dogecoin_tx* tx = dogecoin_tx_new();
+        size_t consumed = 0;
+        ok = tx && dogecoin_tx_deserialize(scan.p, scan.len, tx, &consumed) &&
+             tx->vin && tx->vin->len && tx->vout && tx->vout->len &&
+             consumed > 0 && consumed <= scan.len;
+        if (ok) {
+            dogecoin_tx_hash(tx, txids[i]);
+            deser_skip(&scan, consumed);
+        }
+        if (tx) dogecoin_tx_free(tx);
+    }
+
+    uint256_t root;
+    dogecoin_bool mutated = false;
+    if (ok && scan.len == 0) {
+        dogecoin_compute_merkle_root(txids, tx_count, root, &mutated);
+        ok = !mutated && memcmp(root, expected_merkle_root, sizeof(root)) == 0;
+    } else {
+        ok = false;
+    }
+    dogecoin_free(txids);
+    return ok;
 }
 
 static const unsigned int HEADERS_MAX_RESPONSE_TIME = 120;
@@ -321,6 +359,180 @@ static int spv_pqc_buffer_pending(dogecoin_spv_client* client,
     spv_pqc_add_pending(client, entry);
     return 1;
 }
+
+static void spv_pqc_expire_pending(dogecoin_spv_client* client, uint32_t height)
+{
+    spv_pqc_pending_commit_t* head = spv_pqc_table(client);
+    spv_pqc_pending_commit_t *entry, *tmp;
+    HASH_ITER(hh, head, entry, tmp) {
+        if (height >= entry->height && height - entry->height > 144) {
+            HASH_DEL(head, entry);
+            if (entry->txc_raw) dogecoin_free(entry->txc_raw);
+            dogecoin_free(entry);
+        }
+    }
+    client->pqc_pending_commits = head;
+}
+
+static cstring* spv_pqc_wallet_prevout_script(dogecoin_spv_client* client,
+                                               const dogecoin_tx* txc,
+                                               uint32_t expected_height)
+{
+    if (!client || client->sync_transaction != dogecoin_wallet_check_transaction ||
+        !client->sync_transaction_ctx || !txc || !txc->vin || !txc->vin->len)
+        return NULL;
+
+    dogecoin_wallet* wallet = (dogecoin_wallet*)client->sync_transaction_ctx;
+    uint256_t txc_hash;
+    dogecoin_tx_hash(txc, txc_hash);
+    dogecoin_wtx* txc_wtx = dogecoin_wallet_get_wtx(wallet, txc_hash);
+    if (!txc_wtx || !txc_wtx->tx || txc_wtx->height != expected_height)
+        return NULL;
+
+    const dogecoin_tx_in* input0 = vector_idx(txc->vin, 0);
+    if (!input0) return NULL;
+    dogecoin_wtx* prev_wtx = dogecoin_wallet_get_wtx(wallet, input0->prevout.hash);
+    if (!prev_wtx || !prev_wtx->tx || prev_wtx->height > expected_height ||
+        !prev_wtx->tx->vout ||
+        input0->prevout.n >= prev_wtx->tx->vout->len)
+        return NULL;
+
+    const dogecoin_tx_out* prevout = vector_idx(prev_wtx->tx->vout, input0->prevout.n);
+    if (!prevout || !prevout->script_pubkey) return NULL;
+    return cstr_new_buf((const uint8_t*)prevout->script_pubkey->str,
+                        prevout->script_pubkey->len);
+}
+
+static void spv_pqc_v2_process_reveal(dogecoin_spv_client* client,
+                                      const dogecoin_tx* txr,
+                                      uint32_t height, uint32_t position)
+{
+    uint8_t tag[4], commitment[32], *pk = NULL, *sig = NULL;
+    size_t pk_len = 0, sig_len = 0;
+    if (!dogecoin_pqc_carrier_v2_extract(txr, tag, &pk, &pk_len, &sig, &sig_len, commitment))
+        return;
+
+    dogecoin_pqc_algo_t algo;
+    const char* label;
+    if (!memcmp(tag, "FLC1", 4)) {
+        algo = DOGECOIN_PQC_ALGO_FALCON;
+        label = "falcon";
+    } else if (!memcmp(tag, "DIL2", 4)) {
+        algo = DOGECOIN_PQC_ALGO_DILITHIUM;
+        label = "mldsa44";
+#ifdef USE_RACCOON_G
+    } else if (!memcmp(tag, "RCG4", 4)) {
+        algo = DOGECOIN_PQC_ALGO_RACCOONG;
+        label = "raccoong";
+#endif
+    } else {
+        goto cleanup;
+    }
+
+    spv_pqc_pending_commit_t* pending = spv_pqc_find_pending(client, commitment);
+    if (!pending || pending->algo != algo) {
+        if (client->nodegroup && client->nodegroup->log_write_cb)
+            client->nodegroup->log_write_cb("[%s-v2] Reveal not verified: no matching TX_C at height=%u txpos=%u\n",
+                                            label, height, position);
+        goto cleanup;
+    }
+    if (!client->sync_transaction_ctx ||
+        client->sync_transaction != dogecoin_wallet_check_transaction) {
+        if (client->nodegroup && client->nodegroup->log_write_cb)
+            client->nodegroup->log_write_cb("[%s-v2] Reveal not verified: wallet-backed transaction lookup is unavailable at height=%u txpos=%u\n",
+                                            label, height, position);
+        goto cleanup;
+    }
+
+    dogecoin_tx* txc = dogecoin_tx_new();
+    cstring* prev_script = NULL;
+    size_t consumed = 0;
+    dogecoin_bool verified = false, verification_attempted = false;
+    if (txc && dogecoin_tx_deserialize(pending->txc_raw, pending->txc_raw_len, txc, &consumed) &&
+        consumed == pending->txc_raw_len && txc->vin && txc->vin->len) {
+        prev_script = spv_pqc_wallet_prevout_script(client, txc, pending->height);
+        if (prev_script) {
+            verification_attempted = true;
+            verified = dogecoin_pqc_carrier_v2_verify(
+                txc, txr, prev_script, pending->height, pending->txpos,
+                height, position, NULL);
+        }
+    }
+    if (verified) {
+        uint256_t txc_hash, txr_hash;
+        char txc_hex[65], txr_hex[65], commit_hex[65];
+        dogecoin_tx_hash(txc, txc_hash);
+        dogecoin_tx_hash(txr, txr_hash);
+        utils_bin_to_hex(txc_hash, 32, txc_hex);
+        utils_bin_to_hex(txr_hash, 32, txr_hex);
+        utils_reverse_hex(txc_hex, 64);
+        utils_reverse_hex(txr_hex, 64);
+        utils_bin_to_hex(commitment, 32, commit_hex);
+        spv_pqc_pending_commit_t* head = spv_pqc_table(client);
+        HASH_DEL(head, pending);
+        client->pqc_pending_commits = head;
+        if (pending->txc_raw) dogecoin_free(pending->txc_raw);
+        dogecoin_free(pending);
+        if (client->nodegroup && client->nodegroup->log_write_cb)
+            client->nodegroup->log_write_cb("[%s-v2] Reveal signature and carrier verification PASSED at height=%u txpos=%u txc=%s txr=%s commit=%s\n",
+                                            label, height, position, txc_hex, txr_hex, commit_hex);
+    } else if (verification_attempted && client->nodegroup && client->nodegroup->log_write_cb) {
+        client->nodegroup->log_write_cb("[%s-v2] Reveal verification FAILED at height=%u txpos=%u\n",
+                                        label, height, position);
+    } else if (client->nodegroup && client->nodegroup->log_write_cb) {
+            client->nodegroup->log_write_cb("[%s-v2] Reveal not verified: wallet does not contain authenticated TX_C and input-0 prevout data at height=%u txpos=%u\n",
+                                            label, height, position);
+    }
+    if (prev_script) cstr_free(prev_script, true);
+    if (txc) dogecoin_tx_free(txc);
+cleanup:
+    if (pk) dogecoin_free(pk);
+    if (sig) dogecoin_free(sig);
+}
+
+#if defined(USE_TESTS)
+dogecoin_bool dogecoin_spv_test_pqc_v2_pair(
+    dogecoin_spv_client* client, dogecoin_wallet* wallet,
+    const dogecoin_tx* txc, const dogecoin_tx* txr,
+    uint32_t txc_height, uint32_t txc_position,
+    uint32_t txr_height, uint32_t txr_position)
+{
+    if (!client || !wallet || !txc || !txr) return false;
+    uint8_t commitment[32];
+    dogecoin_pqc_algo_t algo;
+    dogecoin_bool found = false;
+#ifdef USE_LIBOQS
+    if (dogecoin_tx_extract_falcon512_commit(txc, commitment)) {
+        algo = DOGECOIN_PQC_ALGO_FALCON;
+        found = true;
+    } else if (dogecoin_tx_extract_dilithium2_commit(txc, commitment)) {
+        algo = DOGECOIN_PQC_ALGO_DILITHIUM;
+        found = true;
+    }
+#endif
+#ifdef USE_RACCOON_G
+    if (!found && dogecoin_tx_extract_raccoong44_commit(txc, commitment)) {
+        algo = DOGECOIN_PQC_ALGO_RACCOONG;
+        found = true;
+    }
+#endif
+    if (!found) return false;
+
+    cstring* raw = cstr_new_sz(1024);
+    if (!raw) return false;
+    dogecoin_tx_serialize(raw, txc);
+    client->sync_transaction = dogecoin_wallet_check_transaction;
+    client->sync_transaction_ctx = wallet;
+    int buffered = spv_pqc_buffer_pending(client, commitment, algo,
+                                           txc_position, txc_height,
+                                           (const uint8_t*)raw->str, raw->len,
+                                           "pqc-test");
+    cstr_free(raw, true);
+    if (!buffered) return false;
+    spv_pqc_v2_process_reveal(client, txr, txr_height, txr_position);
+    return spv_pqc_find_pending(client, commitment) == NULL;
+}
+#endif
 
 /* Note: a removal helper used to live here but every call site needs
    special-case logic (the TX_R match path moves out `txc_raw` before
@@ -1173,6 +1385,21 @@ void dogecoin_net_spv_post_cmd(dogecoin_node *node, dogecoin_p2p_msg_hdr *hdr, s
                 return;
             }
 
+            if (!dogecoin_spv_block_transactions_match_header(
+                    (const uint8_t*)buf->p, buf->len, amount_of_txs,
+                    pindex->header.merkle_root)) {
+                uint32_t invalid_height = pindex->height;
+                if (!client->headers_db->disconnect_tip(client->headers_db_ctx)) {
+                    dogecoin_free(pindex);
+                }
+                client->nodegroup->log_write_cb(
+                    "Failed to validate full-block transaction merkle root at height=%u from node %d\n",
+                    invalid_height, node->nodeid);
+                node->state &= ~NODE_BLOCKSYNC;
+                node->nodegroup->node_connection_state_changed_cb(node);
+                return;
+            }
+
             client->nodegroup->log_write_cb("Start parsing %d transactions...\n", (int)amount_of_txs);
 
             // update the last block info for the client
@@ -1228,6 +1455,8 @@ void dogecoin_net_spv_post_cmd(dogecoin_node *node, dogecoin_p2p_msg_hdr *hdr, s
                 if (client->sync_transaction) { client->sync_transaction(client->sync_transaction_ctx, tx, i, pindex); }
                 
 #if defined(USE_LIBOQS) || defined(USE_RACCOON_G)
+                spv_pqc_expire_pending(client, (uint32_t)pindex->height);
+                spv_pqc_v2_process_reveal(client, tx, (uint32_t)pindex->height, i);
                 /* --- Phase 1: Detect OP_RETURN commitments --- */
 #ifdef USE_LIBOQS
                 /* Falcon-512: buffer for cross-TX carrier match (TX_C → pending, TX_R validates) */
@@ -1273,7 +1502,7 @@ void dogecoin_net_spv_post_cmd(dogecoin_node *node, dogecoin_p2p_msg_hdr *hdr, s
                 }
 #endif
 
-                /* --- Phase 2: Scan every TX for carrier-format scriptSigs (cross-TX carrier match) --- */
+                /* Scan every TX for carrier-format scriptSigs (cross-TX carrier match). */
                 {
                     dogecoin_pqc_algo_t carrier_algo;
                     const uint8_t* carrier_pk = NULL;
@@ -1342,10 +1571,10 @@ void dogecoin_net_spv_post_cmd(dogecoin_node *node, dogecoin_p2p_msg_hdr *hdr, s
                             }
 
                             if (matched) {
-                                client->nodegroup->log_write_cb("[%s] Valid at height=%d txpos=%u commit=%s carrier_vin=%zu source=carrier_scriptsig matched_txc_txpos=%u pk_len=%zu sig_len=%zu pk_prefix=%s sig_prefix=%s txr_txid=%s\n",
+                                client->nodegroup->log_write_cb("[%s] Commitment match at height=%d txpos=%u commit=%s carrier_vin=%zu source=carrier_scriptsig matched_txc_txpos=%u pk_len=%zu sig_len=%zu pk_prefix=%s sig_prefix=%s txr_txid=%s\n",
                                                                  algo_label, pindex->height, i, commit_hex, carrier_vin, matched_txpos, carrier_pk_len, carrier_sig_len, pk_prefix_hex, sig_prefix_hex, txr_txid_hex);
 
-                                /* Phase 2: Verify PQC signature over TX_C sighash32 (via pqc_carrier module) */
+                                /* Verify the PQC signature over the reconstructed TX_BASE sighash. */
                                 if (matched_txc_raw && matched_txc_raw_len > 0) {
                                     uint8_t verify_sighash[32] = {0};
                                     dogecoin_bool sig_verified = dogecoin_pqc_carrier_verify_reveal(
@@ -1356,10 +1585,10 @@ void dogecoin_net_spv_post_cmd(dogecoin_node *node, dogecoin_p2p_msg_hdr *hdr, s
                                         verify_sighash);
                                     char sighash_hex[65];
                                     utils_bin_to_hex(verify_sighash, 32, sighash_hex);
-                                    client->nodegroup->log_write_cb("[%s] PQC signature verification %s at height=%d txpos=%u sighash=%s\n",
+                                    client->nodegroup->log_write_cb("[%s] Legacy PQC signature verification %s at height=%d txpos=%u sighash=%s\n",
                                         algo_label, sig_verified ? "PASSED" : "FAILED", pindex->height, i, sighash_hex);
                                     if (sig_verified) {
-                                        client->nodegroup->log_write_cb("[%s] Reveal validated: TX_R=%s commit=%s pk_len=%zu sig_len=%zu height=%d\n",
+                                        client->nodegroup->log_write_cb("[%s] Legacy signature valid; carrier linkage not verified: TX_R=%s commit=%s pk_len=%zu sig_len=%zu height=%d\n",
                                             algo_label, txr_txid_hex, commit_hex, carrier_pk_len, carrier_sig_len, pindex->height);
                                     }
                                     dogecoin_free(matched_txc_raw);

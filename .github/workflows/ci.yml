@@ -425,6 +425,11 @@ jobs:
         timeout-minutes: 20
         shell: bash
         run: |
+            if [ "${{ matrix.name }}" = "x86_64-linux-pqc-raccoon-g" ]; then
+              export LD_LIBRARY_PATH="$(pwd)/depends/${{ matrix.host }}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              export DOGECOIN_SUCH_PATH="$(pwd)/such"
+              python3 -m unittest discover -s contrib -p 'pqc_v2_roundtrip_test.py'
+            fi
             case "${{ matrix.name }}" in
               "armhf-linux")
               qemu-arm -E LD_LIBRARY_PATH=/usr/arm-linux-gnueabihf/lib/ /usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3 ./tests

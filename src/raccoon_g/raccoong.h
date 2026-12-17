@@ -75,10 +75,26 @@ dogecoin_bool raccoong_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk
                                       uint8_t* child_sk_out, size_t child_sk_len,
                                       uint8_t* child_pk_out, size_t child_pk_len);
 
+dogecoin_bool raccoong_hd_derive_priv_with_chaincode(
+                                      const uint8_t* parent_sk, size_t parent_sk_len,
+                                      const uint8_t* parent_pk, size_t parent_pk_len,
+                                      const uint8_t chaincode[32],
+                                      uint32_t index, dogecoin_bool hardened,
+                                      uint8_t child_chaincode_out[32],
+                                      uint8_t* child_sk_out, size_t child_sk_len,
+                                      uint8_t* child_pk_out, size_t child_pk_len);
+
 /** @brief Derive public child key (unhardened only). */
 dogecoin_bool raccoong_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
                                      const uint8_t chaincode[32],
                                      uint32_t index,
+                                     uint8_t* child_pk_out, size_t child_pk_len);
+
+dogecoin_bool raccoong_hd_derive_pub_with_chaincode(
+                                     const uint8_t* parent_pk, size_t parent_pk_len,
+                                     const uint8_t chaincode[32],
+                                     uint32_t index,
+                                     uint8_t child_chaincode_out[32],
                                      uint8_t* child_pk_out, size_t child_pk_len);
 
 /** @brief Reported wire sizes. Return 0 until the parameter set is finalized. */

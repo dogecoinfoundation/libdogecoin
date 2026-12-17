@@ -42,25 +42,33 @@ LIBDOGECOIN_BEGIN_DECL
 #define DOGECOIN_PQC_DILITHIUM_PUSH_TOTAL (DOGECOIN_PQC_DILITHIUM_TAG_LEN + DOGECOIN_PQC_DILITHIUM_COMMIT_LEN)
 
 /*
- * Generate a Dilithium2 keypair.
+ * Generate a Dilithium2 keypair (ML-DSA-44 in liboqs).
  */
 #ifdef USE_LIBOQS
 LIBDOGECOIN_API dogecoin_bool dogecoin_dilithium2_keypair(uint8_t** pk, size_t* pk_len,
                                                            uint8_t** sk, size_t* sk_len);
 
 /*
- * Sign a message with Dilithium2.
+ * Sign a message with Dilithium2 (ML-DSA-44) and an empty context.
  */
 LIBDOGECOIN_API dogecoin_bool dogecoin_dilithium2_sign(const uint8_t* sk, size_t sk_len,
                                                         const uint8_t* msg, size_t msg_len,
                                                         uint8_t** sig, size_t* sig_len);
 
 /*
- * Verify a Dilithium2 signature.
+ * Verify a Dilithium2 (ML-DSA-44) signature using an empty context.
  */
 LIBDOGECOIN_API dogecoin_bool dogecoin_dilithium2_verify(const uint8_t* pk, size_t pk_len,
                                                           const uint8_t* msg, size_t msg_len,
                                                           const uint8_t* sig, size_t sig_len);
+
+/* Phase 1 ML-DSA-44, pure mode with the proposal's context string. */
+LIBDOGECOIN_API dogecoin_bool dogecoin_mldsa44_phase1_sign(const uint8_t* sk, size_t sk_len,
+                                                            const uint8_t* msg, size_t msg_len,
+                                                            uint8_t** sig, size_t* sig_len);
+LIBDOGECOIN_API dogecoin_bool dogecoin_mldsa44_phase1_verify(const uint8_t* pk, size_t pk_len,
+                                                              const uint8_t* msg, size_t msg_len,
+                                                              const uint8_t* sig, size_t sig_len);
 
 /*
  * Compute commit = SHA256(pk || sig).

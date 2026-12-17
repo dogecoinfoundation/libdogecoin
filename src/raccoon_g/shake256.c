@@ -27,7 +27,7 @@
 
 /*
  * FIPS 202 Keccak-f[1600] and SHAKE256 — minimal portable C implementation.
- * Self-contained; no dependencies outside <string.h>.  Validated against the
+ * Validated against the
  * FIPS 202 empty-input known answer in test/raccoong_shake_tests.c plus the
  * agreement test against pycryptodome SHAKE256 baked into
  * test/data/raccoong_gaussian_vectors.h (the seed → 8 KiB stream pinned in
@@ -41,6 +41,7 @@
 #include "shake256.h"
 
 #include <string.h>
+#include <dogecoin/mem.h>
 
 /* Keccak round constants. */
 static const uint64_t keccak_rc[24] = {
@@ -106,6 +107,9 @@ static void keccak_f1600(uint64_t s[25])
         }
         // iota
         s[0] ^= keccak_rc[round];
+        dogecoin_mem_zero(C, sizeof(C));
+        dogecoin_mem_zero(D, sizeof(D));
+        dogecoin_mem_zero(B, sizeof(B));
     }
 }
 
@@ -204,6 +208,7 @@ void shake256(uint8_t* out, size_t out_len, const uint8_t* in, size_t in_len)
     shake256_absorb(&ctx, in, in_len);
     shake256_finalize(&ctx);
     shake256_squeeze(&ctx, out, out_len);
+    dogecoin_mem_zero(&ctx, sizeof(ctx));
 }
 
 /*
@@ -279,4 +284,5 @@ void shake128(uint8_t* out, size_t out_len, const uint8_t* in, size_t in_len)
     shake128_absorb(&ctx, in, in_len);
     shake128_finalize(&ctx);
     shake128_squeeze(&ctx, out, out_len);
+    dogecoin_mem_zero(&ctx, sizeof(ctx));
 }

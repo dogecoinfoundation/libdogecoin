@@ -13,7 +13,7 @@ $(package)_dependencies=gmp
 # Pulled in only for --enable-raccoon-g.
 
 define $(package)_set_vars
-  $(package)_config_opts=--disable-shared --enable-static --with-pic
+  $(package)_config_opts=--enable-shared --disable-static --with-pic
   $(package)_config_opts += --disable-dependency-tracking --enable-option-checking
   $(package)_config_opts += --with-gmp=$(host_prefix)
 endef

@@ -87,7 +87,10 @@ LIBDOGECOIN_API dogecoin_bool dogecoin_tx_extract_raccoong44_commit(const dogeco
                                                                      uint8_t out_commit32[DOGECOIN_PQC_RACCOON_COMMIT_LEN]);
 
 /*
- * Derive child secret+public key from parent secret+public keys (BIP32-style).
+ * Experimental BIP32-style private derivation. `index` is the lower
+ * 31-bit child number; `hardened` selects the hardened domain. As in BIP32,
+ * disclosure of a non-hardened child secret and its chaincode permits
+ * recovery of the parent secret.
  */
 LIBDOGECOIN_API dogecoin_bool dogecoin_raccoong44_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len,
                                                                   const uint8_t* parent_pk, size_t parent_pk_len,
@@ -97,11 +100,31 @@ LIBDOGECOIN_API dogecoin_bool dogecoin_raccoong44_hd_derive_priv(const uint8_t* 
                                                                   uint8_t** child_pk, size_t* child_pk_len);
 
 /*
- * Derive child public key from parent public key (non-hardened).
+ * Private derivation that also returns the right half of the derivation
+ * HMAC-SHA512 as the child chaincode.
+ */
+LIBDOGECOIN_API dogecoin_bool dogecoin_raccoong44_hd_derive_priv_with_chaincode(
+                                                                  const uint8_t* parent_sk, size_t parent_sk_len,
+                                                                  const uint8_t* parent_pk, size_t parent_pk_len,
+                                                                  const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                                  uint32_t index, dogecoin_bool hardened,
+                                                                  uint8_t child_chaincode_out[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                                  uint8_t** child_sk, size_t* child_sk_len,
+                                                                  uint8_t** child_pk, size_t* child_pk_len);
+
+/*
+ * Non-hardened public derivation; hardened indices are not supported.
  */
 LIBDOGECOIN_API dogecoin_bool dogecoin_raccoong44_hd_derive_pub(const uint8_t* parent_pk, size_t parent_pk_len,
                                                                  const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
                                                                  uint32_t index,
+                                                                 uint8_t** child_pk, size_t* child_pk_len);
+
+LIBDOGECOIN_API dogecoin_bool dogecoin_raccoong44_hd_derive_pub_with_chaincode(
+                                                                 const uint8_t* parent_pk, size_t parent_pk_len,
+                                                                 const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                                 uint32_t index,
+                                                                 uint8_t child_chaincode_out[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
                                                                  uint8_t** child_pk, size_t* child_pk_len);
 #endif
 

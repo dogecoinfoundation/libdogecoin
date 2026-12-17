@@ -200,7 +200,10 @@ dogecoin_bool dogecoin_raccoong44_keypair(uint8_t** pk, size_t* pk_len,
     uint8_t* sk_buf = (uint8_t*)dogecoin_malloc(skl);
     if (!pk_buf || !sk_buf) {
         if (pk_buf) dogecoin_free(pk_buf);
-        if (sk_buf) dogecoin_free(sk_buf);
+        if (sk_buf) {
+            dogecoin_mem_zero(sk_buf, skl);
+            dogecoin_free(sk_buf);
+        }
         return false;
     }
 
@@ -210,12 +213,15 @@ dogecoin_bool dogecoin_raccoong44_keypair(uint8_t** pk, size_t* pk_len,
      * directly with a caller-supplied seed. */
     uint8_t seed[32];
     if (!dogecoin_random_bytes(seed, sizeof(seed), 0)) {
+        dogecoin_mem_zero(seed, sizeof(seed));
+        dogecoin_mem_zero(sk_buf, skl);
         dogecoin_free(pk_buf);
         dogecoin_free(sk_buf);
         return false;
     }
     if (!raccoong_keygen_from_seed(seed, pk_buf, pkl, sk_buf, skl)) {
         dogecoin_mem_zero(seed, sizeof(seed));
+        dogecoin_mem_zero(sk_buf, skl);
         dogecoin_free(pk_buf);
         dogecoin_free(sk_buf);
         return false;
@@ -269,15 +275,20 @@ dogecoin_bool dogecoin_raccoong44_verify(const uint8_t* pk, size_t pk_len,
     return raccoong_verify(pk, pk_len, msg, msg_len, sig, sig_len);
 }
 
-dogecoin_bool dogecoin_raccoong44_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len,
+static dogecoin_bool raccoong44_hd_derive_priv_impl(
+                                                 const uint8_t* parent_sk, size_t parent_sk_len,
                                                  const uint8_t* parent_pk, size_t parent_pk_len,
                                                  const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
                                                  uint32_t index, dogecoin_bool hardened,
+                                                 uint8_t* child_chaincode,
                                                  uint8_t** child_sk, size_t* child_sk_len,
                                                  uint8_t** child_pk, size_t* child_pk_len)
 {
     if (!parent_sk || !parent_pk || !chaincode ||
         !child_sk || !child_sk_len || !child_pk || !child_pk_len) {
+        return false;
+    }
+    if (index & 0x80000000U) {
         return false;
     }
     if (!raccoong_is_ready()) {
@@ -291,19 +302,93 @@ dogecoin_bool dogecoin_raccoong44_hd_derive_priv(const uint8_t* parent_sk, size_
     uint8_t* sk_buf = (uint8_t*)dogecoin_malloc(skl);
     uint8_t* pk_buf = (uint8_t*)dogecoin_malloc(pkl);
     if (!sk_buf || !pk_buf) {
-        if (sk_buf) dogecoin_free(sk_buf);
+        if (sk_buf) {
+            dogecoin_mem_zero(sk_buf, skl);
+            dogecoin_free(sk_buf);
+        }
         if (pk_buf) dogecoin_free(pk_buf);
         return false;
     }
-    if (!raccoong_hd_derive_priv(parent_sk, parent_sk_len, parent_pk, parent_pk_len,
-                                 chaincode, index, hardened,
-                                 sk_buf, skl, pk_buf, pkl)) {
+    dogecoin_bool derived = child_chaincode
+        ? raccoong_hd_derive_priv_with_chaincode(
+              parent_sk, parent_sk_len, parent_pk, parent_pk_len, chaincode,
+              index, hardened, child_chaincode, sk_buf, skl, pk_buf, pkl)
+        : raccoong_hd_derive_priv(
+              parent_sk, parent_sk_len, parent_pk, parent_pk_len,
+              chaincode, index, hardened, sk_buf, skl, pk_buf, pkl);
+    if (!derived) {
+        dogecoin_mem_zero(sk_buf, skl);
         dogecoin_free(sk_buf);
         dogecoin_free(pk_buf);
+        if (child_chaincode)
+            dogecoin_mem_zero(child_chaincode, DOGECOIN_PQC_RACCOON_CHAINCODE_LEN);
         return false;
     }
     *child_sk = sk_buf;
     *child_sk_len = skl;
+    *child_pk = pk_buf;
+    *child_pk_len = pkl;
+    return true;
+}
+
+dogecoin_bool dogecoin_raccoong44_hd_derive_priv(const uint8_t* parent_sk, size_t parent_sk_len,
+                                                 const uint8_t* parent_pk, size_t parent_pk_len,
+                                                 const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                 uint32_t index, dogecoin_bool hardened,
+                                                 uint8_t** child_sk, size_t* child_sk_len,
+                                                 uint8_t** child_pk, size_t* child_pk_len)
+{
+    return raccoong44_hd_derive_priv_impl(
+        parent_sk, parent_sk_len, parent_pk, parent_pk_len, chaincode,
+        index, hardened, NULL, child_sk, child_sk_len, child_pk, child_pk_len);
+}
+
+dogecoin_bool dogecoin_raccoong44_hd_derive_priv_with_chaincode(
+                                                 const uint8_t* parent_sk, size_t parent_sk_len,
+                                                 const uint8_t* parent_pk, size_t parent_pk_len,
+                                                 const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                 uint32_t index, dogecoin_bool hardened,
+                                                 uint8_t child_chaincode_out[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                 uint8_t** child_sk, size_t* child_sk_len,
+                                                 uint8_t** child_pk, size_t* child_pk_len)
+{
+    if (!child_chaincode_out) return false;
+    return raccoong44_hd_derive_priv_impl(
+        parent_sk, parent_sk_len, parent_pk, parent_pk_len, chaincode,
+        index, hardened, child_chaincode_out,
+        child_sk, child_sk_len, child_pk, child_pk_len);
+}
+
+static dogecoin_bool raccoong44_hd_derive_pub_impl(
+                                                const uint8_t* parent_pk, size_t parent_pk_len,
+                                                const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                uint32_t index,
+                                                uint8_t* child_chaincode,
+                                                uint8_t** child_pk, size_t* child_pk_len)
+{
+    if (!parent_pk || !chaincode || !child_pk || !child_pk_len) {
+        return false;
+    }
+    if (index & 0x80000000U) return false;
+    if (!raccoong_is_ready()) return false;
+
+    size_t pkl = raccoong_pk_len();
+    if (!pkl) return false;
+    uint8_t* pk_buf = (uint8_t*)dogecoin_malloc(pkl);
+    if (!pk_buf) return false;
+    dogecoin_bool derived = child_chaincode
+        ? raccoong_hd_derive_pub_with_chaincode(
+              parent_pk, parent_pk_len, chaincode, index,
+              child_chaincode, pk_buf, pkl)
+        : raccoong_hd_derive_pub(
+              parent_pk, parent_pk_len, chaincode, index, pk_buf, pkl);
+    if (!derived) {
+        dogecoin_free(pk_buf);
+        if (child_chaincode)
+            dogecoin_mem_zero(child_chaincode, DOGECOIN_PQC_RACCOON_CHAINCODE_LEN);
+        return false;
+    }
+
     *child_pk = pk_buf;
     *child_pk_len = pkl;
     return true;
@@ -314,31 +399,21 @@ dogecoin_bool dogecoin_raccoong44_hd_derive_pub(const uint8_t* parent_pk, size_t
                                                 uint32_t index,
                                                 uint8_t** child_pk, size_t* child_pk_len)
 {
-    if (!parent_pk || !chaincode || !child_pk || !child_pk_len) {
-        return false;
-    }
-    if (index & 0x80000000U) {
-        return false; /* hardened derivation requires the secret key */
-    }
-    if (!raccoong_is_ready()) {
-        return false;
-    }
-    size_t pkl = raccoong_pk_len();
-    if (!pkl) {
-        return false;
-    }
-    uint8_t* pk_buf = (uint8_t*)dogecoin_malloc(pkl);
-    if (!pk_buf) {
-        return false;
-    }
-    if (!raccoong_hd_derive_pub(parent_pk, parent_pk_len, chaincode, index,
-                                pk_buf, pkl)) {
-        dogecoin_free(pk_buf);
-        return false;
-    }
-    *child_pk = pk_buf;
-    *child_pk_len = pkl;
-    return true;
+    return raccoong44_hd_derive_pub_impl(
+        parent_pk, parent_pk_len, chaincode, index, NULL, child_pk, child_pk_len);
+}
+
+dogecoin_bool dogecoin_raccoong44_hd_derive_pub_with_chaincode(
+                                                const uint8_t* parent_pk, size_t parent_pk_len,
+                                                const uint8_t chaincode[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                uint32_t index,
+                                                uint8_t child_chaincode_out[DOGECOIN_PQC_RACCOON_CHAINCODE_LEN],
+                                                uint8_t** child_pk, size_t* child_pk_len)
+{
+    if (!child_chaincode_out) return false;
+    return raccoong44_hd_derive_pub_impl(
+        parent_pk, parent_pk_len, chaincode, index, child_chaincode_out,
+        child_pk, child_pk_len);
 }
 
 #endif

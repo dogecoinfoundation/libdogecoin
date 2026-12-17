@@ -123,5 +123,17 @@ void test_raccoong_gaussian(void)
     u_assert_int_eq((int)gaussian_sample(out, /*n=*/3,
                                          raccoong_gauss_seed_bytes), 0);
 
+    /* The signing sampler uses sigma^2 = 2^80, producing values that do
+     * not fit a 32-bit long.  The two XOF words represent 1/2 and 1/4. */
+    const uint8_t wide_xof[16] = {
+        0, 0, 0, 0, 0, 0, 0, 0x40,
+        0, 0, 0, 0, 0, 0, 0, 0x20
+    };
+    int64_t wide_out[2];
+    u_assert_true(gaussian_sample_rounded_from_xof(wide_out, 2, 80,
+                                                   wide_xof, sizeof(wide_xof), NULL));
+    u_assert_true(wide_out[0] == INT64_C(1499953623859));
+    u_assert_true(wide_out[1] == INT64_C(749976811929));
+
     gaussian_sampler_shutdown();
 }
