@@ -613,6 +613,7 @@ IF(USE_TESTS)
         test/mem_tests.c
         test/moon_tests.c
         test/opreturn_tests.c
+        test/pqc_mldsa_vectors_tests.c
         test/psbt_tests.c
         test/rfc6979_tests.c
         test/rng_entropy_tests.c

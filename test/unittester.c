@@ -98,6 +98,9 @@ extern void test_transaction_ts_wrappers();
 extern void test_transaction_ts_multithread_stress();
 #endif
 extern void test_transaction_large(void);
+#ifdef USE_LIBOQS
+extern void test_mldsa44_verify_cpu_independent(void);
+#endif
 extern void test_validation();
 extern void test_tx_serialization();
 extern void test_tx_sighash();
@@ -256,6 +259,9 @@ int main()
 #endif
 #endif
     u_run_test(test_transaction_large);
+#ifdef USE_LIBOQS
+    u_run_test(test_mldsa44_verify_cpu_independent);
+#endif
     u_run_test(test_validation);
     u_run_test(test_tx_serialization);
     u_run_test(test_invalid_tx_deser);

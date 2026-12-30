@@ -302,6 +302,7 @@ tests_SOURCES = \
     test/mem_tests.c \
     test/moon_tests.c \
     test/opreturn_tests.c \
+    test/pqc_mldsa_vectors_tests.c \
     test/qr_tests.c \
     test/random_tests.c \
     test/rmd160_tests.c \
